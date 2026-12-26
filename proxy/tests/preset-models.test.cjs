@@ -1,7 +1,7 @@
 // 档位预设（快速 / 均衡 / 极致 / Fast / Balanced / Primary / Max）的展示规则单测
 //
 // 背景（2026-12-12 实测，各 3~4 次路由稳定）：
-//   国内站：fast-model「快速」×0.15 → 实际落到 hy4-flash-free（credit=0，免费）
+//   国内站：fast-model「快速」×0.15 → 实际落到 hy4.1-flash-free（credit=0，免费）
 //           balanced-model「均衡」×0.5 / deep-model「极致」×1 → 都落到 hy4
 //   国际站：fast-model / balanced-model / primary-model / max-model 是**独立模型**
 //           （resp.model 原样返回），不是别名
@@ -86,7 +86,7 @@ ok('无徽章的中文名不稳（对照组，解释为什么必须加徽章）'
 })());
 
 console.log('\n=== preset_observed 必须按区域区分 ===');
-ok('国内 fast-model 有观测值', presetObservedFor('fast-model', 'cn') === 'hy4-flash-free',
+ok('国内 fast-model 有观测值', presetObservedFor('fast-model', 'cn') === 'hy4.1-flash-free',
   String(presetObservedFor('fast-model', 'cn')));
 ok('国内 balanced-model → hy4', presetObservedFor('balanced-model', 'cn') === 'hy4');
 ok('国内 deep-model → hy4', presetObservedFor('deep-model', 'cn') === 'hy4');
@@ -118,6 +118,16 @@ ok('预设名字里补真实模型', /const realTag = isPreset/.test(modelInfoFn
 ok('真实模型与倍率用「 · 」连接', /tags\.join\(' · '\)/.test(modelInfoFn));
 ok('detail 不再拼倍率（tooltip 只取上下文段）',
   !/detail:.*multLabel/.test(modelInfoFn) && /detail: `\$\{Math\.round\(ctx \/ 1000\)\}k 上下文 · WorkBuddy`/.test(modelInfoFn));
+
+// ⚠️ tooltip 必须是**纯字符串**（2026-12-27 踩过）：
+//    API 类型 `LanguageModelChatInformation.tooltip?: string`；扩展宿主原样传给
+//    主线程后，主线程会 `new MarkdownString(tooltip)` —— 传对象直接 throw，
+//    导致「模型详情面板打不开 + 思考档位切换点不出来」。
+ok('tooltip 是字符串（不是 MarkdownString）',
+  /tooltip: tipLines\.join\(/.test(modelInfoFn) &&
+  // 去掉注释行再查（注释里会提到踩坑经过）
+  !/new vscode\.MarkdownString/.test(modelInfoFn.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n')));
+ok('tooltip 用 Markdown 硬换行（行尾两个空格）', /join\('  \\n'\)/.test(modelInfoFn));
 
 console.log('\n=== 扩展侧：tooltip 说明 ===');
 const hintFn = slice(extSrc, 'function modelRateHint(m) {', '/**\n * 思考内容的上报器');

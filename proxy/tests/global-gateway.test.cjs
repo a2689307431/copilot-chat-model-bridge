@@ -176,6 +176,27 @@ ok('modelList 用 catalogView 读条目', /catalogView\(m\)/.test(modelListCode)
 ok('modelList 不再直接读 m.credits', !/parseCreditMultiplier\(m\.credits\)/.test(modelListCode));
 ok('modelList 的 tags/is_media 来自适配层', /tags: v\.tags/.test(modelListCode) && /is_media: v\.isMedia/.test(modelListCode));
 
+// ⑤ 官方简介 descriptionZh / descriptionEn（2026-12-27）
+//
+// 上游目录每个模型都带 descriptionZh（例如 deepseek-v4.1-flash 的
+// 「已更新至 V4.1-Flash-1214最新版，支持1M上下文窗口，原生多模态」）。
+// catalogView 必须原样转发，modelList 必须把它带出去 —— 否则客户端只能
+// 退回自己拼的说明，而用户明确要求「按官方的来」。
+console.log('=== 官方简介 descriptionZh / descriptionEn ===');
+const vd1 = catalogView({ id: 'deepseek-v4.1-flash', descriptionZh: '已更新至 V4.1-Flash-1214最新版' });
+ok('原始形状：descriptionZh 被读到', vd1.description === '已更新至 V4.1-Flash-1214最新版', vd1.description);
+const vd2 = catalogView({ id: 'x', descriptionEn: 'Latest flagship' });
+ok('只有 descriptionEn 时兜底用它', vd2.description === 'Latest flagship', vd2.description);
+const vd3 = catalogView({ id: 'x', descriptionZh: '中文优先', descriptionEn: 'English fallback' });
+ok('两者都有时中文优先', vd3.description === '中文优先', vd3.description);
+ok('都没有 → 空串（不是 undefined）', catalogView({ id: 'x' }).description === '');
+ok('descriptionZh 是空白 → 回退到 descriptionEn',
+  catalogView({ id: 'x', descriptionZh: '   ', descriptionEn: 'English' }).description === 'English');
+ok('descriptionZh 不是字符串 → 忽略不炸',
+  catalogView({ id: 'x', descriptionZh: 123, descriptionEn: 'ok' }).description === 'ok');
+ok('modelList 把 description 带出去', /description: v\.description \|\| ''/.test(modelListCode));
+ok('兜底路径也有 description 字段（空串）', /description: '',/.test(proxySrc));
+
 console.log('=== refreshModelIds 优先走上游 fetchModels ===');
 const refreshIdsCode = slice(proxySrc, 'async function refreshModelIds(', '// 同一区域同时只跑一次目录请求');
 const upstreamAt = refreshIdsCode.indexOf('upstream.fetchModels');

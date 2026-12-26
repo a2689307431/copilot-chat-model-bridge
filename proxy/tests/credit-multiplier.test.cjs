@@ -173,11 +173,11 @@ ok('无倍率信息 → 空串', modelRateHint({}) === '');
 
 const hintPreset = modelRateHint({
   is_preset: true,
-  preset_observed: 'hy4-flash-free',
+  preset_observed: 'hy4.1-flash-free',
   credit_multiplier: 0.15,
 });
 ok('预设 tooltip 说明是档位预设', /档位预设/.test(hintPreset), hintPreset);
-ok('预设 tooltip 带实测落地模型', /hy4-flash-free/.test(hintPreset));
+ok('预设 tooltip 带实测落地模型', /hy4\.1-flash-free/.test(hintPreset));
 ok('落到免费模型时额外提示', /该模型本身免费/.test(hintPreset));
 
 console.log(`\n========== 通过 ${pass} / 失败 ${fail} ==========`);

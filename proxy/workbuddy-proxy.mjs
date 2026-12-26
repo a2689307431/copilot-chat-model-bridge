@@ -832,11 +832,53 @@ function normalizeUpstreamStatus(s) {
     active: s.active !== false,
     checkedIn: s.todayCheckedIn === true,
     streakDays: Number(s.streakDays ?? 0),
+    // ⚠️ 上游 fetchCheckinStatus() **不返回** cumulative_days（它只映射 streak_days）。
+    //    这里留 0，由 withCumulativeDays() 补读（见下方注释）。
+    cumulativeDays: Number(s.cumulativeDays ?? 0),
     totalCredits: Number(s.totalCredits ?? 0),
     todayCredit: Number(s.todayCredit ?? 0),
     isStreakDay: s.isStreakDay === true,
     activityName: typeof s.activityName === 'string' ? s.activityName : '',
   };
+}
+
+/**
+ * 补读「累计签到天数」（`cumulative_days`）。
+ *
+ * ⚠️ **必须读这一项，否则「连签 N 天」是错的**（2026-12-27 用户反馈发现）：
+ *
+ *   实测 4 个国内账号的原始响应：
+ *     `streak_days: 32, cumulative_days: 32, checkin_dates: []`
+ *     `streak_days: 36, cumulative_days: 36, checkin_dates: []`
+ *     `streak_days: 31, cumulative_days: 31, checkin_dates: []`
+ *     `streak_days: 40, cumulative_days: 40, checkin_dates: []`
+ *   活动自 2026-09-30 起（已过约 88 天），光签了 31~40 天 —— 中间明显断过，
+ *   但 `streak_days` 依然等于 `cumulative_days` → **国内端根本不重置连签**，
+ *   那个数字实际就是「累计天数」。
+ *
+ *   国际站则是真连签：`streak_days: 2, cumulative_days: 8, checkin_dates: [8 天...]`。
+ *
+ *   所以 UI 不能一律写「连签」：两者相等 → 说「累计」；不等 → 「连签 X 天 · 累计 Y 天」。
+ *
+ * 为什么不能直接改 `tryUpstreamStatus` 的调用：上游 `fetchCheckinStatus()` 的返回
+ * 结构里就没有 `cumulative_days`（lib 那个 `numberField` 只取 `streak_days`），
+ * 只能自己再读一次原始接口（同一个 `/v2/billing/meter/checkin-activity-status`）。
+ * 一次只读请求，对低频的签到状态查询来说可接受。
+ */
+async function withCumulativeDays(cred, accountId, st) {
+  if (!st || !st.ok) return st;
+  if (Number(st.cumulativeDays) > 0) return st;
+  try {
+    const { http, body } = await callCheckinEndpoint(cred, '/v2/billing/meter/checkin-activity-status');
+    if (http >= 200 && http < 300) {
+      const cum = Number(pickField(body, 'cumulative_days') ?? 0);
+      if (Number.isFinite(cum) && cum > 0) st.cumulativeDays = cum;
+    }
+  } catch (e) {
+    // 补读失败不影响主流程：UI 会退回「已签 N 天」
+    log(`补读累计签到天数失败（${accountId}）：${e?.message || e}`);
+  }
+  return st;
 }
 
 /** 上游 fetchCheckinStatus() 失败时，刷新一次 token 再试。 */
@@ -867,7 +909,8 @@ async function checkinStatusFor(accountId, region = 'cn') {
 
   // 优先用模块自带的实现：它的 billing 头带完整 wire identity，和官方客户端一致
   const native = await tryUpstreamStatus(cred, accountId, region);
-  if (native) return native;
+  // 上游那个返回里没有 cumulative_days，补读一次（见 withCumulativeDays 注释）
+  if (native) return await withCumulativeDays(cred, accountId, native);
 
   let { http, body } = await callCheckinEndpoint(cred, '/v2/billing/meter/checkin-activity-status');
   if (http === 401 || http === 403) {
@@ -882,6 +925,8 @@ async function checkinStatusFor(accountId, region = 'cn') {
     active: pickField(body, 'active') !== false,
     checkedIn: pickField(body, 'today_checked_in') === true || pickField(body, 'today_checked_in') === 1,
     streakDays: Number(pickField(body, 'streak_days') ?? 0),
+    // 累计签到天数（这个接口的原始数据里就有，直接取）
+    cumulativeDays: Number(pickField(body, 'cumulative_days') ?? 0),
     totalCredits: Number(pickField(body, 'total_credits') ?? 0),
     todayCredit: Number(pickField(body, 'today_credit') ?? pickField(body, 'daily_credit') ?? 0),
     isStreakDay: pickField(body, 'is_streak_day') === true,
@@ -1842,12 +1887,12 @@ function isRouterModelId(id) {
 //    ROUTER_MODEL_IDS 里 —— 上游把它们当真实条目发布。但实测行为等同于路由器：
 //    由服务端决定最终落哪个模型。
 //
-// 实测（2026-12-12，各 3~4 次，路由稳定）：
+// 实测（2026-12-27 复核，上游 5.43.6）：
 //
 //   国内站（名字是中文）：
-//     fast-model     「快速」 ×0.15 → 实际落到 `hy4-flash-free`（**credit=0，免费**）
-//     balanced-model 「均衡」 ×0.5  → 实际落到 `hy4`
-//     deep-model     「极致」 ×1    → 实际落到 `hy4`
+//     fast-model     「快速」 ×0.15 → 实际落到 `hy4.1-flash-free`（**credit=0，免费**）
+//     balanced-model 「均衡」 ×0.5  → 实际落到 `hy4`（credit≈0.09）
+//     deep-model     「极致」 ×1    → 实际落到 `hy4`（credit≈0.06）
 //   国际站（名字是英文，**不是别名**，是独立模型）：
 //     fast-model     「Fast」     ×0.34 → resp.model 原样返回，credit=0
 //     balanced-model 「Balanced」 ×0.59 → 独立
@@ -1855,7 +1900,7 @@ function isRouterModelId(id) {
 //     max-model      「Max」      ×1.33 → 独立
 //
 // ⚠️ **目录给预设的倍率不可信**：国内 `fast-model` 标 ×0.15，实际走的是免费
-//    的 `hy4-flash-free`；`balanced-model`(×0.5) 和 `deep-model`(×1) 落到的是
+//    的 `hy4.1-flash-free`；`balanced-model`(×0.5) 和 `deep-model`(×1) 落到的是
 //    同一个 `hy4`。所以这些条目的 `credit_multiplier` 是「档位名义价」，
 //    不是真实计费。UI 必须说清楚（见 is_preset / preset_observed）。
 //
@@ -1885,7 +1930,7 @@ const PRESET_ORDER = new Map([
 const PRESET_BADGES = ['①', '②', '③', '④', '⑤'];
 
 /**
- * 实测观测到的落地模型（**仅国内站**，2026-12-12）。
+ * 实测观测到的落地模型（**仅国内站**，2026-12-27 复核）。
  *
  * ⚠️ 必须按区域区分：国际站也有同名 `fast-model` / `balanced-model`，
  *    但它们是**独立模型**（`resp.model` 原样返回），不是别名。
@@ -1897,9 +1942,15 @@ const PRESET_BADGES = ['①', '②', '③', '④', '⑤'];
  *
  * **只是提示，不是契约** —— 服务端随时可能改，所以只在名字/tooltip 里说明，
  * 绝不拿它做计费或路由决策。
+ *
+ * ⚠️ **值要跟着上游模型改名**：2026-12-27 复核发现 fast-model 的落地模型
+ *    从 `hy4-flash-free` 改成了 `hy4.1-flash-free`（目录里 `hy4-flash-free`
+ *    已经不见了）。**这是个会静默过期的硬编码** —— 上游改一次名，这里就
+ *    永远显示旧名字，用户会以为选「快速」会落到一个已下线的模型。
+ *    升级上游后若发现目录里没有这个值，要重新实测一次。
  */
 const PRESET_OBSERVED_CN = new Map([
-  ['fast-model', 'hy4-flash-free'],
+  ['fast-model', 'hy4.1-flash-free'],
   ['balanced-model', 'hy4'],
   ['deep-model', 'hy4'],
 ]);
@@ -2098,6 +2149,14 @@ function catalogView(m) {
   const tags = Array.isArray(m?.tags) ? m.tags : [];
   const reasoning = m?.reasoning;
 
+  // 官方简介：目录里每个模型都带 `descriptionZh` / `descriptionEn`
+  // （例如 deepseek-v4.1-flash → 「已更新至 V4.1-Flash-1214最新版，支持1M上下文窗口，原生多模态」）。
+  // ⚠️ 归一化形状（`parseUpstreamModel`）里这两个字段是**可选**的，所以要做空值保护。
+  // 用中文优先、英文兜底 —— 界面语言是中文。
+  const descZh = typeof m?.descriptionZh === 'string' ? m.descriptionZh.trim() : '';
+  const descEn = typeof m?.descriptionEn === 'string' ? m.descriptionEn.trim() : '';
+  const description = descZh || descEn || '';
+
   return {
     ctx,
     contextDefault: cwObj?.defaultLength ?? (cwNum || ctx),
@@ -2107,6 +2166,8 @@ function catalogView(m) {
     isMedia: tags.some((t) => MEDIA_TAGS.includes(t)),
     maxOutput: m?.maxOutputTokens ?? m?.maxTokens ?? null,
     credits: m?.credits ?? null,
+    // 官方简介（原样转发，不改写 —— 上游改了这里自动跟着变）
+    description,
     supportsImages: m?.supportsImages ?? false,
     // 归一化形状里没有 supportsReasoning 字段，用 reasoning 块是否存在代替
     supportsReasoning: m?.supportsReasoning ?? (reasoning !== undefined),
@@ -2786,6 +2847,9 @@ function modelList(region = 'cn') {
         reasoning_effort_default: v.reasoningDefault,
         can_disable_thinking: v.canDisableThinking,
         credits: v.credits,
+        // 官方简介：目录原样给的中文描述（界面语言是中文，所以直接用它）。
+        // 没简介的模型返回空串，前端会退回自己拼的说明。
+        description: v.description || '',
         // ── 积分倍率（1.0.6 起）──────────────────────────────────────
         // credit_multiplier 是解析好的数字（0 = 免费），拿不到就是 null
         // ⚠️ 档位预设的这个数是「档位名义价」，不是真实计费（见 PRESET_MODEL_IDS
@@ -2878,6 +2942,8 @@ function modelList(region = 'cn') {
           : {}),
         // 标记「这条来自快照」，客户端/排查时能区分
         from_fallback: true,
+        // 快照没有官方简介（目录没拉到），给空串让前端退回自己的说明
+        description: '',
       };
     }),
   };

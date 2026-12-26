@@ -563,6 +563,30 @@ function localDayKey(d = new Date()) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
+/**
+ * 签到天数的文案。
+ *
+ * ⚠️ **不能一律写「连签 N 天」**（2026-12-27 用户发现）：
+ *    实测国内站 4 个账号的 `streak_days` **恒等于** `cumulative_days`
+ *    （32/32、36/36、31/31、40/40），`checkin_dates` 还是空数组 ——
+ *    也就是说国内端**不重置连签**，那个数字实际是「累计天数」。
+ *    国际站才是真的连签（streak=2、cumulative=8、checkin_dates 有 8 个日期）。
+ *
+ *    所以按两个数判断：
+ *      · 两者不等 → 「连签 X 天 · 累计 Y 天」（国际站这种真连签）
+ *      · 两者相等 → 「累计 N 天」（国内站 —— 说「连签」会被用户质疑）
+ *      · 老代理 / 兜底没 cumulativeDays → 「已签 N 天」（不误导）
+ */
+function checkinDaysLabel(ck) {
+  if (!ck) return '';
+  const streak = Number(ck.streakDays) || 0;
+  const cum = Number(ck.cumulativeDays) || 0;
+  if (cum > 0 && streak > 0 && streak !== cum) return `连签 ${streak} 天 · 累计 ${cum} 天`;
+  if (cum > 0) return `累计 ${cum} 天`;
+  if (streak > 0) return `已签 ${streak} 天`;
+  return '';
+}
+
 /** 跑一轮签到并汇报。silent = 不弹窗（自动签到用）。 */
 async function performCheckin({ silent = false, ids = null, region = null } = {}) {
   if (checkinRunning) {
@@ -614,7 +638,8 @@ async function doCheckin({ silent = false, ids = null, region = null } = {}) {
   if (!silent) {
     const detail = results.length
       ? results.map((r) => {
-        const streak = r.status?.streakDays ? `（连续 ${r.status.streakDays} 天）` : '';
+        const days = checkinDaysLabel(r.status);
+        const streak = days ? `（${days}）` : '';
         return `${r.name || r.id}：${r.message || r.result}${streak}`;
       }).join('\n')
       : '还没有登录任何账号。';
@@ -2192,7 +2217,8 @@ function formatWalletDetail(account, detail, checkin) {
     `剩余合计：${formatCredits(detail?.total ?? account.credits) ?? '—'} 积分`,
   ];
   if (checkin?.checkedIn) {
-    lines.push(`签到：今日已签 · 连续 ${checkin.streakDays || 1} 天` +
+    const days = checkinDaysLabel(checkin);
+    lines.push(`签到：今日已签${days ? ' · ' + days : ''}` +
       (checkin.todayCredit ? ` · 今日 +${checkin.todayCredit}` : ''));
   } else if (checkin) {
     lines.push('签到：今日未签');
@@ -2225,9 +2251,12 @@ async function walletOverview(accounts, checkinMap) {
     // 只有裸模型名（老客户端 / 手动 curl）才会落到默认账号上。
     if (a.id === trackedAccountId) marks.push('状态栏跟踪');
     const ck = checkinMap.get(a.id);
-    // streakDays 是「连续天数」（上游字段 streak_days），不是累计次数。
-    // 别简写成「已签 N 天」——那看着像总共签了多少天。
-    if (ck?.checkedIn) marks.push(`连签 ${ck.streakDays || 1} 天`);
+    // ⚠️ 别写「连签 N 天」—— 上游国内站的 streak_days 恒等于 cumulative_days
+    //    （不重置），写「连签」会被用户质疑。用 checkinDaysLabel 按两个数判断。
+    if (ck?.checkedIn) {
+      const days = checkinDaysLabel(ck);
+      if (days) marks.push(days);
+    }
     // 冷却中：这个账号刚失败过，请求会优先落到别的账号上。
     // 只在本进程观察到（内存态），重启代理就清空 —— 用来解释「为什么没走我选的账号」。
     if (a.cooldownSec > 0) marks.push(`冷却 ${Math.ceil(a.cooldownSec / 60)} 分钟`);
@@ -2405,7 +2434,8 @@ async function walletAccountDetail(account, { force = true, checkin = null } = {
     description: checkin === null || checkin === undefined
       ? '状态未知'
       : checkin.checkedIn
-        ? `今日已签 · 连续 ${checkin.streakDays || 1} 天` + (checkin.todayCredit ? ` · +${checkin.todayCredit}` : '')
+        ? `今日已签 · ${checkinDaysLabel(checkin) || `已签 ${checkin.streakDays || 1} 天`}` +
+          (checkin.todayCredit ? ` · +${checkin.todayCredit}` : '')
         : '今日未签',
     got: 'info',
   });
@@ -2810,7 +2840,11 @@ function modelRateHint(m) {
   if (m?.is_preset === true) {
     lines.push('这是「档位预设」：由服务端按负载/策略挑具体模型，倍率只是名义价。');
     if (typeof m.preset_observed === 'string' && m.preset_observed) {
-      const isFreeTarget = m.preset_observed === 'hy4-flash-free';
+      // ⚠️ 这里**不能写死某个模型名**：上游会改模型的 id（2026-12-27 实测
+      //    「快速」的落地模型从 `hy4-flash-free` 改成了 `hy4.1-flash-free`）。
+      //    笔误一次就是「预设还能用，但提示说落在已下线的模型上」。
+      //    改成看名字里有没有 free 段 —— 免费模型的 id 都带它。
+      const isFreeTarget = /(^|[-_.])free([-_.]|$)/.test(m.preset_observed);
       lines.push(
         `　实测落到：${m.preset_observed}` +
         (isFreeTarget ? '（该模型本身免费，所以实际可能不扣积分）' : '') +
@@ -3434,24 +3468,54 @@ class WorkBuddyProvider {
       // 思考档位面板：只对「上游声明了 reasoning 能力」的模型出现。
       // 旧版 VS Code 会忽略这个字段，行为退回默认档。
       const thinkSchema = buildThinkingSchema(m);
-      const thinkHint = thinkSchema
-        ? `\n思考档位：${thinkSchema.properties.reasoningEffort.enum.length} 档可选`
-        : '';
       // 积分倍率：同一次对话 kimi-k3-1（×1.62）花的是 deepseek-v4.1-flash
       // （×0.11）的 15 倍。名字里已经带 ×N，这里只补充说明。
       const rateHint = modelRateHint(m);
+      // 官方简介：上游目录 `descriptionZh` 原样转发（`m.description`）。
+      // 有就用官方原文，**不要自己改写** —— 上游改一句描述，这里跟着变。
+      // 没有简介的模型（或走兜底快照时）放空，退回我们自己拼的说明。
+      const officialDesc = typeof m.description === 'string' ? m.description.trim() : '';
+
+      // ⚠️ **tooltip 必须是纯字符串**（不是 MarkdownString！）。
+      //
+      //    实测踩坑（2026-12-27）：这里曾改成 `new vscode.MarkdownString(...)`
+      //    （为了用 `<span style="color:var(...)">` 上色），结果**模型详情面板
+      //    打不开、思考档位切换也点不出来**。
+      //    根因：`LanguageModelChatInformation.tooltip` 的 API 类型就是 `string`
+      //    （vscode.d.ts：`readonly tooltip?: string;`）。扩展宿主把这个值
+      //    原样传给主线程，主线程会 `new MarkdownString(tooltip, {supportThemeIcons:true})`
+      //    —— 传进去的是对象 → 构造器 `typeof value !== "string"` 直接 throw
+      //    → 悬停/详情的渲染整条挂掉。
+      //    所以**颜色做不了**（字符串 tooltip 的 markdown 渲染是 supportHtml:false，
+      //    HTML 会被剥掉）。别再试这条路。
+      //
+      // ⚠️ VS Code 会把字符串 tooltip 当 **Markdown** 渲染：单个 `\n` 会被合并成空格
+      //    （实测「…128000 输出WorkBuddy 积分计费…」糊成一段），所以要用
+      //    **Markdown 硬换行**（行尾两个空格 + \n）。
+      const tipLines = [];
+      tipLines.push(baseName);
+      if (officialDesc) tipLines.push(officialDesc);
+      tipLines.push(`${ctx} 上下文 / ${maxOut} 输出`);
+      tipLines.push('WorkBuddy 积分计费');
+      // rateHint 是 `\n` 开头、每行一项的纯文本：去掉开头空行即可
+      for (const line of rateHint.split('\n')) {
+        const t = line.trim();
+        if (t) tipLines.push(t);
+      }
+      if (m.account_name) {
+        tipLines.push(`账号：${m.account_name}${m.account_current ? '（桌面端当前选中）' : ''}`);
+      }
+      if (groupName) tipLines.push(`分组：${groupName}`);
+      if (thinkSchema) {
+        tipLines.push(`思考档位：${thinkSchema.properties.reasoningEffort.enum.length} 档可选`);
+      }
       return {
         id: m.id,
         name,
         family: 'workbuddy',
         version: '1.0.0',
         detail: `${Math.round(ctx / 1000)}k 上下文 · WorkBuddy`,
-        tooltip:
-          `${baseName}\n${ctx} 上下文 / ${maxOut} 输出\nWorkBuddy 积分计费` +
-          rateHint +
-          (m.account_name ? `\n账号：${m.account_name}${m.account_current ? '（桌面端当前选中）' : ''}` : '') +
-          (groupName ? `\n分组：${groupName}` : '') +
-          thinkHint,
+        tooltip: tipLines.join('  \n'),
         maxInputTokens: ctx,
         maxOutputTokens: maxOut,
         isUserSelectable: true,
