@@ -144,6 +144,31 @@ jobs:
       - name: Token 估算（离线单测）
         run: node proxy/tests/token-estimate.test.cjs
 
+      # 目录/探测请求的账号换号兜底（2026-12-28 回归）：
+      # 当前账号 401 时必须换下一个账号，否则整区退回内置快照（上下文/简介全丢）。
+      - name: 目录换号兜底（离线单测）
+        run: node proxy/tests/catalog-failover.test.cjs
+
+      # 区域模型 id 编码：两侧解析规则必须一致（issue #1）。
+      - name: 区域模型 id 编码（离线单测）
+        run: node proxy/tests/region-model-id.test.cjs
+
+      # OAuth 资料端点 + 身份字段校验（空资料会导致账号 id 塌缩成幽灵）。
+      - name: OAuth 资料校验（离线单测）
+        run: node proxy/tests/oauth-profile.test.cjs
+
+      # 国际站网关分流（品牌域不互认）与默认区域必须全区。
+      - name: 国际站网关/默认区域（离线单测）
+        run: node proxy/tests/global-gateway.test.cjs
+
+      # 档位预设展示规则（名义倍率标注、置顶、落地模型观测值）。
+      - name: 档位预设展示（离线单测）
+        run: node proxy/tests/preset-models.test.cjs
+
+      # 跨区域唯一「当前账号」的读写与不变量。
+      - name: 跨区当前账号（离线单测）
+        run: node proxy/tests/active-account.test.cjs
+
       # 真实加载一遍纯函数模块，抓「删了声明没删赋值」「忘了 require」这类
       # node --check 查不出的问题（它们只在运行时爆 ReferenceError）。
       - name: 模块可加载性
