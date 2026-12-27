@@ -72,15 +72,18 @@ const realNames = [
   'Hy4', 'Hy4 flash', 'MiniMax-M4', 'DeepSeek-V4.1-Flash', 'GLM-5.4',
   'Kimi-K3.1-Pro', 'Space-Bunny', 'Step-5', 'GPT-6-Astra', 'Grok-4.7',
 ];
+// ⚠️ 必须显式给 locale：不传时依赖系统默认排序规则 —— GitHub 的 Linux runner
+//    （C/en_US 默认）和 Windows 中文系统给出的中文排序完全不同，断言会在 CI 上随机红。
+const zhCompare = (a, b) => a.localeCompare(b, 'zh-CN');
 const presetNames = ['快速', '均衡', '极致'].map((n, i) => `${PRESET_BADGES[i]} ${n}`);
 const all = [...presetNames, ...realNames];
-const sorted = [...all].sort((a, b) => a.localeCompare(b));
+const sorted = [...all].sort(zhCompare);
 const topThree = sorted.slice(0, 3);
 ok('带徽章的预设占据排序前 3',
   topThree.every((n) => PRESET_BADGES.some((b) => n.startsWith(b))),
   JSON.stringify(topThree));
 ok('无徽章的中文名不稳（对照组，解释为什么必须加徽章）', (() => {
-  const plain = [...['快速', '均衡', '极致'], ...realNames].sort((a, b) => a.localeCompare(b));
+  const plain = [...['快速', '均衡', '极致'], ...realNames].sort(zhCompare);
   // 中文名其实会排在最前，但顺序按拼音反转（极致 < 均衡 < 快速）→ 与预期档位顺序相反
   return plain[0] === '极致' && plain[2] === '快速';
 })());
