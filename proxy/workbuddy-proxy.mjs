@@ -2177,6 +2177,54 @@ function catalogView(m) {
   };
 }
 
+/**
+ * 「区域级」请求（模型目录 / 可用性探测）的候选凭据列表。
+ *
+ * ⚠️ 不能只拿 `getCred(region)`：它只返回 `store.resolve()` 选中的那**一个**
+ *    账号（通常是「当前账号」）。那个账号的凭据一旦失效（典型：桌面端写入的
+ *    只读凭据过期/被撤销），一次 401 就会把整个区域的目录请求打死 → 退回
+ *    内置快照 → 用户看到「所有模型都没了上下文和简介」。
+ *    而聊天的账号池是有换号兜底的，于是表现成「能聊天，但模型列表全残」。
+ *
+ * 顺序和聊天一致：当前账号 → 其它账号（冷却中的排最后，但不删）。
+ * 拿不到账号列表（vault 异常等）时退回 `getCred(region)` 的单凭据行为。
+ */
+async function candidateCreds(region = 'cn') {
+  let accounts = [];
+  try {
+    accounts = await listAccounts(region);
+  } catch (e) {
+    log(`[${region}] 账号列表读取失败，改用单凭据：${e?.message || e}`);
+  }
+  if (!accounts.length) {
+    try {
+      const cred = await getCred(region);
+      return cred ? [{ id: null, name: '默认凭据', cred }] : [];
+    } catch {
+      return [];
+    }
+  }
+  let ordered = accounts;
+  try {
+    const cur = await pickCurrentAccount(region, accounts);
+    if (cur) ordered = [cur, ...accounts.filter((a) => a.id !== cur.id)];
+  } catch { /* 拿不到 current 就用原顺序 */ }
+  const cooled = (a) => isCoolingDown(region, a.id);
+  if (ordered.some(cooled)) {
+    ordered = [...ordered.filter((a) => !cooled(a)), ...ordered.filter(cooled)];
+  }
+  const out = [];
+  for (const a of ordered) {
+    try {
+      const cred = await credForAccount(a.id, region);
+      if (cred) out.push({ id: a.id, name: a.accountName || a.id, cred });
+    } catch (e) {
+      log(`[${region}] 账号「${a.accountName || a.id}」凭据不可用：${e?.message || e}`);
+    }
+  }
+  return out;
+}
+
 // 拉目录并按插件规则筛选。这是权威清单 —— 和 DSH 里看到的一致。
 async function refreshModelIds(region = 'cn') {
   const st = modelState[region] ?? modelState.cn;
@@ -2222,52 +2270,89 @@ async function refreshModelIds(region = 'cn') {
   };
 
   try {
-    const cred = await getCred(region);
+    // 目录请求走「候选凭据逐个试」，不是单凭据 —— 当前账号失效时换下一个，
+    // 别让一个坏账号把整个区域的目录打成内置快照（详见 candidateCreds 注释）。
+    const cands = await candidateCreds(region);
+    if (!cands.length) {
+      log(`[${region}] 没有可用账号凭据，模型目录无法刷新`);
+      return false;
+    }
 
-    // ① 优先走上游的 fetchModels。
-    //
-    // ⚠️ 这不是「更省事」，是**国际站唯一正确的读法**：
-    //    · 两区都读 `/v3/config`（官方 App 用的那份文档）；
-    //    · 国际站要分别用 CLI UA 和 App UA 各读一次再合并 —— 两份文档不是
-    //      超集关系，只读一份就会丢掉整批模型（fast-model / balanced-model /
-    //      primary-model / hy4-preview 只在 CLI 那份里）。
-    //    早先代理自己只打 `/v2/enterprises/personal/models`（国内站专用端点），
-    //    国际站恒定 HTTP 404 → 全程吃内置快照，用户拿不到实时目录和促销。
-    if (typeof upstream.fetchModels === 'function') {
-      try {
-        const r = await upstream.fetchModels(cred);
-        const selected = Array.isArray(r?.models) ? r.models : [];
-        if (r?.degraded) {
-          log(`[${region}] 目录降级：缺 ${r.degraded.missing}，用 ${r.degraded.used} 顶上`);
+    let lastReason = '';
+    for (const { id: accountId, name: accountName, cred } of cands) {
+      let rejected = false;
+
+      // ① 优先走上游的 fetchModels。
+      //
+      // ⚠️ 这不是「更省事」，是**国际站唯一正确的读法**：
+      //    · 两区都读 `/v3/config`（官方 App 用的那份文档）；
+      //    · 国际站要分别用 CLI UA 和 App UA 各读一次再合并 —— 两份文档不是
+      //      超集关系，只读一份就会丢掉整批模型（fast-model / balanced-model /
+      //      primary-model / hy4-preview 只在 CLI 那份里）。
+      //    早先代理自己只打 `/v2/enterprises/personal/models`（国内站专用端点），
+      //    国际站恒定 HTTP 404 → 全程吃内置快照，用户拿不到实时目录和促销。
+      if (typeof upstream.fetchModels === 'function') {
+        try {
+          const r = await upstream.fetchModels(cred);
+          const selected = Array.isArray(r?.models) ? r.models : [];
+          if (r?.degraded) {
+            log(`[${region}] 目录降级：缺 ${r.degraded.missing}，用 ${r.degraded.used} 顶上`);
+          }
+          if (applyCatalog(selected, promosFromModels(selected))) {
+            log(`[${region}] 目录来源：账号「${accountName}」`);
+            return true;
+          }
+          lastReason = `上游 fetchModels 返回空清单（${accountName}）`;
+          log(`[${region}] ${lastReason}`);
+        } catch (e) {
+          rejected = isCredentialRejected(e);
+          lastReason = `上游 fetchModels 失败（${accountName}）：${whyFetchFailed(e)}`;
+          log(`[${region}] ${lastReason}，改用自己的目录请求`);
         }
-        if (applyCatalog(selected, promosFromModels(selected))) return true;
-        log(`[${region}] 上游 fetchModels 返回空清单`);
+      }
+
+      // ② 兜底：自己的实现（历史行为，主要服务国内站）。
+      try {
+        const base = chatBaseOf(cred);
+        const res = await fetch(`${base}${MODELS_CATALOG_PATH}`, {
+          headers: catalogHeaders(cred), // 用 PRODUCT_UA，不是 CLIENT_UA
+          signal: AbortSignal.timeout(20_000),
+        });
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) rejected = true;
+          lastReason = `模型目录 HTTP ${res.status}（${accountName}）`;
+          log(`[${region}] ${lastReason}`);
+        } else {
+          const j = await res.json();
+          if (j.code !== 0) {
+            lastReason = `模型目录 code=${j.code} ${j.msg || ''}（${accountName}）`;
+            log(`[${region}] ${lastReason}`);
+          } else {
+            const data = j.data ?? {};
+            const selected = selectCliModels(data.models, data.agents);
+            if (applyCatalog(selected, parsePromotions(data.modelPromotions))) {
+              log(`[${region}] 目录来源：账号「${accountName}」`);
+              return true;
+            }
+            lastReason = `目录解析为空（${accountName}）`;
+            log(`[${region}] ${lastReason}`);
+          }
+        }
       } catch (e) {
-        log(`[${region}] 上游 fetchModels 失败，改用自己的目录请求：${whyFetchFailed(e)}`);
+        if (isCredentialRejected(e)) rejected = true;
+        lastReason = `模型目录异常（${accountName}）：${whyFetchFailed(e)}`;
+        log(`[${region}] ${lastReason}`);
+      }
+
+      // 凭据被拒（401/403）→ 记冷却（之后的目录请求它会排到最后），换下一个账号。
+      if (rejected) {
+        if (accountId) markCooldown(region, accountId, 'session_dead');
+        if (cands.length > 1) log(`[${region}] 账号「${accountName}」凭据被拒，目录请求换下一个账号`);
       }
     }
-
-    // ② 兜底：自己的实现（历史行为，主要服务国内站）。
-    const base = chatBaseOf(cred);
-    const res = await fetch(`${base}${MODELS_CATALOG_PATH}`, {
-      headers: catalogHeaders(cred), // 用 PRODUCT_UA，不是 CLIENT_UA
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!res.ok) {
-      log(`模型目录 HTTP ${res.status}，退回该区域内置常量`);
-      return false;
-    }
-    const j = await res.json();
-    if (j.code !== 0) {
-      log(`模型目录 code=${j.code} ${j.msg || ''}，退回该区域内置常量`);
-      return false;
-    }
-    const data = j.data ?? {};
-    const selected = selectCliModels(data.models, data.agents);
-    if (applyCatalog(selected, parsePromotions(data.modelPromotions))) return true;
-    log('目录解析为空，退回该区域内置常量');
+    log(`[${region}] 所有账号的模型目录请求都失败（最后原因：${lastReason || '未知'}），退回内置快照`);
   } catch (e) {
-    log(`模型目录异常：${whyFetchFailed(e)}`);
+    log(`[${region}] 模型目录异常：${whyFetchFailed(e)}`);
   }
   return false;
 }
@@ -2295,34 +2380,56 @@ async function verifyModels(region = 'cn') {
   );
   if (!chatModels.length) return;
 
+  // 和目录请求一样用候选凭据：不能每个探测都走 getCred() ——
+  // 当前账号一旦失效，所有模型都会被误判成「不可用」。
+  const cands = await candidateCreds(region);
+  if (!cands.length) {
+    log(`[${region}] 没有可用账号凭据，跳过模型可用性探测`);
+    return;
+  }
+
   log(`探测 ${chatModels.length} 个 chat 模型可用性…`);
   const ok = new Set();
   const bad = [];
 
   const probe = async (id) => {
-    try {
-      const cred = await getCred(region);
-      // 和正式请求走同一套整形 + 同一套头（含 wire identity），保持一致
-      const probeSrc = JSON.stringify({
-        model: id,
-        messages: [{ role: 'user', content: '在' }],
-        stream: true,
-        max_tokens: 8,
-      });
-      const probeBody = typeof prepareChatBody === 'function' ? prepareChatBody(probeSrc, {}) : probeSrc;
-      // 优先用模块自带的 probeChat（自己管超时，且和 chatStream 共用头）
-      if (typeof upstream.probeChat === 'function') {
-        const r = await upstream.probeChat(cred, probeBody, AbortSignal.timeout(45_000));
-        if (r?.ok) { ok.add(id); try { await r.response?.body?.cancel(); } catch { /* ignore */ } }
-        else bad.push(id);
-        return;
+    // 和正式请求走同一套整形 + 同一套头（含 wire identity），保持一致
+    const probeSrc = JSON.stringify({
+      model: id,
+      messages: [{ role: 'user', content: '在' }],
+      stream: true,
+      max_tokens: 8,
+    });
+    const probeBody = typeof prepareChatBody === 'function' ? prepareChatBody(probeSrc, {}) : probeSrc;
+    // 按候选账号依次探测：401/403 是账号凭据问题（不是模型不可用）→ 换下一个；
+    // 其它失败（模型不存在 / 策略拒绝…）换账号也一样 → 直接判不可用。
+    for (const { cred } of cands) {
+      try {
+        // 优先用模块自带的 probeChat（自己管超时，且和 chatStream 共用头）
+        if (typeof upstream.probeChat === 'function') {
+          const r = await upstream.probeChat(cred, probeBody, AbortSignal.timeout(45_000));
+          if (r?.ok) {
+            ok.add(id);
+            try { await r.response?.body?.cancel(); } catch { /* ignore */ }
+            return;
+          }
+          if (r?.status === 401 || r?.status === 403) continue;
+          break;
+        }
+        const res = await fetchChatRaw(cred, probeBody, AbortSignal.timeout(45_000));
+        if (res.ok) {
+          ok.add(id);
+          try { await res.body?.cancel(); } catch { /* ignore */ }
+          return;
+        }
+        if (res.status === 401 || res.status === 403) continue;
+        break;
+      } catch (e) {
+        if (isCredentialRejected(e)) continue;
+        break;
       }
-      const res = await fetchChatRaw(cred, probeBody, AbortSignal.timeout(45_000));
-      if (res.ok) { ok.add(id); try { await res.body?.cancel(); } catch { /* ignore */ } }
-      else bad.push(id);
-    } catch {
-      bad.push(id);
     }
+    bad.push(id);
   };
 
   for (let i = 0; i < chatModels.length; i += 5) {
@@ -2914,6 +3021,14 @@ function modelList(region = 'cn') {
   //    国际站没有这个 id，会直接 11102 报错。
   const lastResort = region === 'global' ? 'hy4flash-free' : 'deepseek-v4-flash';
   const list = ids.length ? ids : [lastResort];
+  // 快照条目本身带 name / contextWindow / maxTokens（归一化形状，例如
+  // deepseek-v4.1-flash → 1000000 / 128000）。以前这里只取 id，导致「退回快照」
+  // 时所有模型都被前端显示成默认 128000/32000 上下文。现在用 catalogView
+  // 把能读到的字段原样带出去（拿不到就不填，客户端自己会兜底）。
+  const snapshots = new Map();
+  for (const m of fallbackModelsFor(region)) {
+    if (m && typeof m === 'object' && typeof m.id === 'string') snapshots.set(m.id, m);
+  }
   log(`[${region}] 模型目录未就绪，用内置快照兜底（${list.length} 个，可能已过期）`);
   // 兜底路径也用同一套预设置顶规则（快照里同样有 fast-model / balanced-model …）
   const ordered = [...list].sort((a, b) => {
@@ -2926,11 +3041,16 @@ function modelList(region = 'cn') {
     data: ordered.map((id) => {
       const isPreset = isPresetModelId(id);
       const presetIdx = isPreset ? (PRESET_ORDER.get(id) ?? 99) : -1;
+      const snap = snapshots.get(id);
+      const v = snap ? catalogView(snap) : null;
+      const snapName = typeof snap?.name === 'string' && snap.name.trim() ? snap.name.trim() : '';
       return {
         id,
         object: 'model',
         created: Math.floor(Date.now() / 1000),
         owned_by: 'workbuddy',
+        // 预设沿用「序号徽章 + id」（下拉框排序依赖它）；普通模型给快照显示名
+        // （拿不到就退 id，避免 perAccount 拼出 "undefined · 账号"）
         ...(isPreset
           ? {
             name: `${PRESET_BADGES[Math.min(presetIdx, PRESET_BADGES.length - 1)]} ${id}`,
@@ -2938,6 +3058,15 @@ function modelList(region = 'cn') {
             ...(presetObservedFor(id, region)
               ? { preset_observed: presetObservedFor(id, region) }
               : {}),
+          }
+          : { name: snapName || id }),
+        // 上下文 / 输出 / 倍率：快照里有的字段照常带出
+        ...(v && v.ctx > 0 ? { context_length: v.ctx } : {}),
+        ...(v && v.maxOutput ? { max_output_tokens: v.maxOutput } : {}),
+        ...(v && typeof v.mult === 'number'
+          ? {
+            credit_multiplier: v.mult,
+            credit_multiplier_label: creditMultiplierLabel(v.mult),
           }
           : {}),
         // 标记「这条来自快照」，客户端/排查时能区分

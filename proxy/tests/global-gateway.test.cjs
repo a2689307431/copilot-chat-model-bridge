@@ -204,7 +204,10 @@ const ownCatalogAt = refreshIdsCode.indexOf('MODELS_CATALOG_PATH');
 ok('先试 upstream.fetchModels（在自己的目录请求之前）',
   upstreamAt > 0 && ownCatalogAt > 0 && upstreamAt < ownCatalogAt);
 ok('降级时打日志（缺哪份文档）', /目录降级：缺 \$\{r\.degraded\.missing\}/.test(refreshIdsCode));
-ok('失败才退到自己的目录请求', /上游 fetchModels 失败，改用自己的目录请求/.test(refreshIdsCode));
+// 1.0.11 起每条日志带上账号名（换号排查需要），文案变成「上游 fetchModels 失败（账号）：…」
+ok('失败才退到自己的目录请求',
+  /上游 fetchModels 失败（\$\{accountName\}）/.test(refreshIdsCode) &&
+  /改用自己的目录请求/.test(refreshIdsCode));
 ok('促销从模型的 promos 还原', /promosFromModels/.test(refreshIdsCode));
 
 console.log(`\n========== 通过 ${pass} / 失败 ${fail} ==========`);
