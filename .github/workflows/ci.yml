@@ -169,6 +169,24 @@ jobs:
       - name: 跨区当前账号（离线单测）
         run: node proxy/tests/active-account.test.cjs
 
+      # Qoder 协议层（lib/qoder/*：COSY 签名 / 请求体编码 / 端点常量）与账号存储。
+      - name: Qoder 协议层（离线单测）
+        run: node proxy/tests/qoder-protocol.test.cjs
+
+      - name: Qoder 账号存储（离线单测）
+        run: node proxy/tests/qoder-store.test.cjs
+
+      - name: Qoder 流式解包（离线单测）
+        run: node proxy/tests/qoder-stream.test.cjs
+
+      # 上下文档位 / 思考档位归一化 / 目录元数据 / 请求体计费归因字段。
+      - name: Qoder 档位与元数据（离线单测）
+        run: node proxy/tests/qoder-tier.test.cjs
+
+      # Qoder 签到（活动平台 campaigns）的纯逻辑：只领 CREDITS 活动 / 领取响应分类。
+      - name: Qoder 签到逻辑（离线单测）
+        run: node proxy/tests/qoder-checkin.test.cjs
+
       # 真实加载一遍纯函数模块，抓「删了声明没删赋值」「忘了 require」这类
       # node --check 查不出的问题（它们只在运行时爆 ReferenceError）。
       - name: 模块可加载性

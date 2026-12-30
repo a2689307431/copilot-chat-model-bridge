@@ -30,8 +30,17 @@ const MUST_HAVE = [
   'release-parse.js',
   'package.json',
   'proxy/workbuddy-proxy.mjs',
+  'proxy/checkin-days.mjs',
+  'proxy/qoder/api.mjs',
+  'proxy/qoder/routes.mjs',
+  'proxy/qoder/store.mjs',
+  'proxy/qoder/tier.mjs',
+  'proxy/qoder/checkin.mjs',
   'lib/package.json',
   /^lib\/host-heartbeat-[\w.-]+\.js$/,
+  'lib/qoder/constants.js',
+  'lib/qoder/cosy.js',
+  'lib/qoder/encoding.js',
 ];
 
 // 绝不能出现的条目
