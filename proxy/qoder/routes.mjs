@@ -98,6 +98,14 @@ function candidateAccounts(preferredId) {
   return head ? [head, ...all.filter((a) => a.id !== head.id)] : all;
 }
 
+/** 模型目录按分组账号严格读取，避免把别的账号目录贴到当前组名下。 */
+function modelCatalogCandidates(preferredId, accounts = listAccounts()) {
+  const id = String(preferredId || '').trim();
+  if (!id) return candidateAccounts();
+  const account = accounts.find((a) => a.id === id);
+  return account ? [account] : [];
+}
+
 function refreshPersist(next) {
   try { upsertAccount(next); } catch { /* 落盘失败不影响本轮请求 */ }
 }
@@ -138,8 +146,10 @@ function modelToApi(m) {
 let lastCatalogError = '';
 
 async function buildModelList(preferredId) {
-  const accts = candidateAccounts(preferredId);
-  if (!accts.length) return { data: [], error: 'no-account' };
+  const accts = modelCatalogCandidates(preferredId);
+  if (!accts.length) {
+    return { data: [], error: preferredId ? 'account-not-found' : 'no-account' };
+  }
   let lastErr = null;
   for (const acct of accts) {
     try {
@@ -351,7 +361,13 @@ export async function handleQoderRoute(req, res, u) {
     let body;
     try { body = await readJsonBody(req); } catch { return sendJson(res, 400, { error: { message: 'invalid JSON body' } }); }
 
-    const candidates = candidateAccounts(body.__account_id);
+    const preferredId = typeof body.__account_id === 'string' ? body.__account_id.trim() : '';
+    if (preferredId && !listAccounts().some((a) => a.id === preferredId)) {
+      return sendJson(res, 404, {
+        error: { message: '指定的 Qoder 账号已不存在，请重新生成模型分组或选择其它账号' },
+      });
+    }
+    const candidates = candidateAccounts(preferredId || undefined);
     if (!candidates.length) {
       return sendJson(res, 401, { error: { message: '还没有 Qoder 账号，请先登录（命令面板 → Qoder: 登录）' } });
     }
@@ -395,6 +411,8 @@ export async function handleQoderRoute(req, res, u) {
           'cache-control': 'no-cache',
           connection: 'keep-alive',
           'access-control-allow-origin': '*',
+          'x-qoder-account-id': encodeURIComponent(acct.id),
+          'x-qoder-account-name': encodeURIComponent(acct.name || acct.id),
         });
 
         // 用同一个 decoder 继续读后续字节（不要把已解码字符串再编回字节，
@@ -492,4 +510,9 @@ async function pumpReplay(peek, decoder, res) {
 }
 
 /** 测试用导出（不参与线上路径）。 */
-export const __test__ = { normalizeInnerChunk, peekFirstFrame, pumpReplay };
+export const __test__ = {
+  normalizeInnerChunk,
+  peekFirstFrame,
+  pumpReplay,
+  modelCatalogCandidates,
+};

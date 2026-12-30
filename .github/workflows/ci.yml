@@ -132,6 +132,18 @@ jobs:
       - name: 思考流上报（离线单测）
         run: node proxy/tests/thinking-stream.test.cjs
 
+      - name: 工具调用流结束收尾（离线单测）
+        run: node proxy/tests/tool-call-flush.test.cjs
+
+      - name: 匿名健康检查隐私边界（离线单测）
+        run: node proxy/tests/health-public.test.cjs
+
+      - name: 上下文 token 估算校准（离线单测）
+        run: node proxy/tests/token-calibration.test.cjs
+
+      - name: Copilot Provider 分组与取消请求（离线单测）
+        run: node proxy/tests/provider-integration.test.cjs
+
       # 消息转换：历史思考回填（reasoning_content）+ 工具调用 + system 角色。
       # 不回填历史思考会让模型看不到自己上一轮怎么想的，思考语言会漂移
       # （实测中文占比 6% → 19%）。

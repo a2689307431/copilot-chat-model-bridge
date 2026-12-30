@@ -1,8 +1,8 @@
 {
   "name": "vscode-connect-workbuddy",
-  "displayName": "Connect WorkBuddy",
-  "description": "把 WorkBuddy / Qoder 的模型接进 VS Code Copilot Chat 的模型下拉框，支持多账号分组与剩余积分显示（非官方）",
-  "version": "1.1.0",
+  "displayName": "Connect WorkBuddy + Qoder",
+  "description": "把 WorkBuddy / CodeBuddy 和 Qoder 模型接入 VS Code Copilot Chat，支持双区、多账号与积分管理（非官方）",
+  "version": "1.1.1",
   "publisher": "connect-workbuddy",
   "license": "MIT",
   "engines": {
@@ -48,7 +48,7 @@
       }
     ],
     "configuration": {
-      "title": "WorkBuddy for Copilot Chat",
+      "title": "WorkBuddy + Qoder for Copilot Chat",
       "properties": {
         "connect-workbuddy.proxyUrl": {
           "type": "string",
@@ -117,17 +117,17 @@
       {
         "command": "connect-workbuddy.showCredits",
         "title": "钱包（账号余额）",
-        "category": "WorkBuddy"
+        "category": "模型账号"
       },
       {
         "command": "connect-workbuddy.checkin",
         "title": "每日签到",
-        "category": "WorkBuddy"
+        "category": "模型账号"
       },
       {
         "command": "connect-workbuddy.syncGroups",
-        "title": "按账号生成模型分组",
-        "category": "WorkBuddy"
+        "title": "同步模型分组",
+        "category": "模型账号"
       },
       {
         "command": "connect-workbuddy.refresh",
@@ -168,12 +168,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/a2689307431/vscode-connect-workbuddy.git"
+    "url": "https://github.com/a2689307431/copilot-chat-model-bridge.git"
   },
   "bugs": {
-    "url": "https://github.com/a2689307431/vscode-connect-workbuddy/issues"
+    "url": "https://github.com/a2689307431/copilot-chat-model-bridge/issues"
   },
-  "homepage": "https://github.com/a2689307431/vscode-connect-workbuddy#readme",
+  "homepage": "https://github.com/a2689307431/copilot-chat-model-bridge#readme",
   "keywords": [
     "workbuddy",
     "codebuddy",
@@ -192,13 +192,17 @@
     "test:kde": "node proxy/tests/kde-proxy.test.cjs",
     "test:thinking": "node proxy/tests/thinking-schema.test.cjs",
     "test:selftest": "node proxy/workbuddy-proxy.mjs --selftest",
-    "test": "npm run test:selftest && npm run test:net && npm run test:parse && npm run test:kde && npm run test:thinking && npm run test:thinking-stream && npm run test:convert && npm run test:tokens && npm run test:failover && npm run test:catalog && npm run test:rates && npm run test:mid && npm run test:oauth && npm run test:gateway && npm run test:preset && npm run test:active && npm run test:qoder",
+    "test": "npm run test:selftest && npm run test:net && npm run test:parse && npm run test:kde && npm run test:thinking && npm run test:thinking-stream && npm run test:tool-call-flush && npm run test:health-public && npm run test:token-calibration && npm run test:provider-integration && npm run test:convert && npm run test:tokens && npm run test:failover && npm run test:catalog && npm run test:rates && npm run test:mid && npm run test:oauth && npm run test:gateway && npm run test:preset && npm run test:active && npm run test:qoder",
     "test:failover": "node proxy/tests/failover-report.test.cjs",
     "test:catalog": "node proxy/tests/catalog-failover.test.cjs",
     "test:qoder": "node proxy/tests/qoder-protocol.test.cjs && node proxy/tests/qoder-store.test.cjs && node proxy/tests/qoder-stream.test.cjs && node proxy/tests/qoder-tier.test.cjs && node proxy/tests/qoder-checkin.test.cjs",
     "sync:upstream": "node scripts/sync-upstream.mjs",
     "test:rates": "node proxy/tests/credit-multiplier.test.cjs",
     "test:thinking-stream": "node proxy/tests/thinking-stream.test.cjs",
+    "test:tool-call-flush": "node proxy/tests/tool-call-flush.test.cjs",
+    "test:health-public": "node proxy/tests/health-public.test.cjs",
+    "test:token-calibration": "node proxy/tests/token-calibration.test.cjs",
+    "test:provider-integration": "node proxy/tests/provider-integration.test.cjs",
     "test:convert": "node proxy/tests/message-convert.test.cjs",
     "test:tokens": "node proxy/tests/token-estimate.test.cjs",
     "test:region": "node proxy/tests/region-merge.test.cjs",

@@ -4,9 +4,9 @@
 // 覆盖: 格式解析 / HTTP 代理 / SOCKS5 代理 / 直连 / PAC / 302 重定向 / sha256
 const { parseProxy, normalizeProxyUrl, systemProxy, httpGet, readStreamAll } = require('../../update-net');
 
-const GH_API = 'https://api.github.com/repos/a2689307431/vscode-connect-workbuddy/releases/latest';
+const GH_API = 'https://api.github.com/repos/a2689307431/copilot-chat-model-bridge/releases/latest';
 const GH_VSIX =
-  'https://github.com/a2689307431/vscode-connect-workbuddy/releases/download/v1.0.0/vscode-connect-workbuddy-1.0.0.vsix';
+  'https://github.com/a2689307431/copilot-chat-model-bridge/releases/download/v1.0.0/vscode-connect-workbuddy-1.0.0.vsix';
 const EXPECT_SHA = '489927438c1834391a34efac2e94e33dbdf9b1449e9d2df1247d8b1dedbc8522';
 
 let pass = 0;

@@ -67,7 +67,7 @@ ${body}
 module.exports = {
   toOpenAIMessages, mapRole, isThinkingPart, isDataPart,
   LanguageModelTextPart, LanguageModelThinkingPart, LanguageModelToolCallPart,
-  LanguageModelToolResultPart, LanguageModelChatMessageRole,
+  LanguageModelToolResultPart, LanguageModelDataPart, LanguageModelChatMessageRole,
 };
 `;
 
@@ -76,7 +76,7 @@ new Function('module', code)(mod);
 const {
   toOpenAIMessages, mapRole, isThinkingPart,
   LanguageModelTextPart, LanguageModelThinkingPart, LanguageModelToolCallPart,
-  LanguageModelToolResultPart, LanguageModelChatMessageRole,
+  LanguageModelToolResultPart, LanguageModelDataPart, LanguageModelChatMessageRole,
 } = mod.exports;
 
 const P = (v) => new LanguageModelTextPart(v);
@@ -178,6 +178,19 @@ console.log('\n=== 工具调用 / 结果 ===');
   ok('参数是 JSON 字符串', JSON.parse(a.tool_calls[0].function.arguments).path === 'a.js');
   const t = out.find((m) => m.role === 'tool');
   ok('tool 结果消息', t && t.tool_call_id === 'call_1' && t.content === '文件内容');
+}
+{
+  const image = new LanguageModelDataPart(Uint8Array.from([0, 1, 2]), 'image/png');
+  const out = toOpenAIMessages([
+    msg(LanguageModelChatMessageRole.User, [
+      new LanguageModelToolResultPart('call_image', [P('截图结果：'), image]),
+    ]),
+  ]);
+  const tool = out.find((m) => m.role === 'tool');
+  ok('工具结果里的图片保留为多模态内容',
+    Array.isArray(tool?.content) && tool.content.length === 2);
+  ok('工具结果里的图片 data URL 正确',
+    tool?.content?.[1]?.image_url?.url === 'data:image/png;base64,AAEC');
 }
 {
   // 思考 + 工具调用共存

@@ -3121,15 +3121,14 @@ const server = http.createServer(async (req, res) => {
         try {
           const cred = await getCred(r);
           Object.assign(one, { region: r, domain: cred.domain, signedIn: true });
-        } catch (e) {
-          Object.assign(one, { region: r, signedIn: false, error: String(e?.message || e) });
+        } catch {
+          // /health is intentionally unauthenticated for local process discovery.
+          // Do not expose credential-specific errors to arbitrary local web pages.
+          Object.assign(one, { region: r, signedIn: false });
         }
         try {
           const accts = await listAccounts(r);
           one.accounts = accts.length;
-          one.accountNames = accts.map((a) => a.accountName);
-          const used = pool[r]?.lastUsed && accts.find((a) => a.id === pool[r].lastUsed);
-          if (used) one.lastUsedAccount = used.accountName;
         } catch { /* ignore */ }
         byRegion[r] = one;
       }

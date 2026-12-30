@@ -27,6 +27,7 @@ package.json.bak
 package.json.bak-*
 HANDOFF.md.*
 README.md.*
+handoff-backups/**
 
 # 手动启动用的 bat（扩展会自动拉起代理，这个只在调试时方便）
 proxy/*.bat

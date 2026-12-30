@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * WorkBuddy for Copilot Chat
+ * Connect WorkBuddy + Qoder for Copilot Chat
  *
  * 通过 VS Code 的 languageModelChatProviders API，把本地 WorkBuddy 代理
  * (http://127.0.0.1:8799/v1) 暴露的模型注入到 Copilot Chat 的模型下拉框里。
@@ -32,7 +32,7 @@ const DEFAULT_PROXY_URL = 'http://127.0.0.1:8799/v1';
 //   · 不能静默安装 —— 调 installExtension 会走 VS Code 的安装流程
 //   · 装完必须重载窗口才生效（扩展代码已在内存里，替换文件不影响运行中的实例）
 //   · 只有「我自己拉起的仓库」可信；不接受任意 URL（见下 releaseRepo）
-const RELEASE_REPO = 'a2689307431/vscode-connect-workbuddy';
+const RELEASE_REPO = 'a2689307431/copilot-chat-model-bridge';
 const UPDATE_LAST_CHECK_KEY = 'updateLastCheck';
 const UPDATE_SKIP_KEY = 'updateSkippedVersion';
 // 每天最多查一次，避免打开窗口就发请求
@@ -46,6 +46,7 @@ let qoderProviderRef = null;
 let lastUpdateError = '';
 // 已知的新版本号；非空时状态栏会加个提示
 let pendingUpdateVersion = null;
+let lastQoderFailoverNotice = { pair: '', at: 0 };
 
 let output;
 function log(...args) {
@@ -611,7 +612,7 @@ async function doCheckin({ silent = false, ids = null, region = null } = {}) {
   for (const s of settled) {
     if (s.status === 'rejected') { errors.push(s.reason); continue; }
     for (const x of Array.isArray(s.value.j.results) ? s.value.j.results : []) {
-      results.push({ ...x, region: s.value.region });
+      results.push({ ...x, region: s.value.region, platform: 'workbuddy' });
     }
   }
 
@@ -677,7 +678,7 @@ async function doCheckin({ silent = false, ids = null, region = null } = {}) {
       // 全失败是异常，保留对话框引人注意，但明细走 toast 的按钮
       void vscode.window
         .showErrorMessage(
-          `${failed.length} 个账号签到失败`,
+          checkinHeadline(results, claimed, already, failed),
           '查看详情',
           '显示日志'
         )
@@ -689,19 +690,7 @@ async function doCheckin({ silent = false, ids = null, region = null } = {}) {
           }
         });
     } else {
-      // 累加所有账号的签到收益 —— 早先只取 claimed[0].credit，
-      // 4 个账号各 +100 时会显示「+100」，看着像总数，是误导。
-      const totalGain = claimed.reduce((sum, r) => sum + (Number(r.credit) || 0), 0);
-      // 两个平台一起签 → 通知不再写死 WorkBuddy；有跨平台时补一句平台分布
-      const wbN = claimed.filter((r) => r.platform !== 'qoder').length;
-      const qdN = claimed.filter((r) => r.platform === 'qoder').length;
-      const platPart = wbN && qdN ? `（WorkBuddy ${wbN} 个 · Qoder ${qdN} 个）` : '';
-      const headline = claimed.length
-        ? `签到成功 ${claimed.length} 个账号${platPart}` +
-          (totalGain > 0 ? `，+${totalGain} 积分` : '')
-        : failed.length
-          ? `${failed.length} 个账号签到失败`
-          : '今天已经签过了';
+      const headline = checkinHeadline(results, claimed, already, failed);
       // 非阻塞 toast —— 不挡住用户，明细点「详情」再看
       void vscode.window.showInformationMessage(headline, '详情').then((pick) => {
         if (pick === '详情') {
@@ -711,6 +700,30 @@ async function doCheckin({ silent = false, ids = null, region = null } = {}) {
     }
   }
   return { claimed, already, failed, results };
+}
+
+/** 共享签到命令按实际参与的平台标注摘要，避免 Qoder-only 被写成 WorkBuddy。 */
+function checkinHeadline(results, claimed, already, failed) {
+  const relevant = claimed.length ? claimed : failed.length ? failed : already.length ? already : results;
+  const hasWorkBuddy = relevant.some((r) => r.platform !== 'qoder');
+  const hasQoder = relevant.some((r) => r.platform === 'qoder');
+  const platform = hasWorkBuddy && hasQoder
+    ? 'WorkBuddy + Qoder'
+    : hasQoder
+      ? 'Qoder'
+      : hasWorkBuddy
+        ? 'WorkBuddy'
+        : '';
+  const prefix = platform ? `${platform}：` : '';
+  const totalGain = claimed.reduce((sum, r) => sum + (Number(r.credit) || 0), 0);
+
+  if (claimed.length) {
+    return `${prefix}签到成功 ${claimed.length} 个账号` +
+      (totalGain > 0 ? `，+${totalGain} 积分` : '');
+  }
+  if (failed.length) return `${prefix}${failed.length} 个账号签到失败`;
+  if (already.length) return `${prefix}今天已经签过了`;
+  return results.length ? `${prefix}今天没有可领取的签到奖励` : '还没有登录任何账号';
 }
 
 const AUTO_CHECKIN_KEY = 'autoCheckinDay';
@@ -1916,14 +1929,12 @@ async function autoSyncGroups(context, { silent = true } = {}) {
 // ── Qoder 账号分组（与 WorkBuddy 的 chatLanguageModels.json 分组同一套机制）──
 const QODER_GROUP_PREFIX = 'Qoder';
 
-function qoderGroupNameFor(account, allAccounts) {
+function qoderGroupNameFor(account) {
   const badge = account.region === 'intl' ? '国际' : '国内';
   const nick = String(account.name || account.id || '').trim();
-  const pool = Array.isArray(allAccounts) ? allAccounts : [];
-  const multiRegion = pool.some((a) => (a.region === 'intl') !== (account.region === 'intl'));
-  return multiRegion
-    ? `${QODER_GROUP_PREFIX} · ${badge} · ${nick}`
-    : `${QODER_GROUP_PREFIX} · ${nick}`;
+  // Qoder 同时支持国内版和国际版；即使当前只有一个区域，也标清楚，
+  // 免得用户看到「Qoder · 昵称」却不知道这是哪一个站点的账号。
+  return `${QODER_GROUP_PREFIX} · ${badge} · ${nick}`;
 }
 
 function isOurQoderGroup(g) {
@@ -1946,7 +1957,7 @@ function syncQoderAccountGroups(context, accounts) {
   const want = [];
   const seenName = new Set(others.map((g) => `${g.vendor}:${g.name}`));
   for (const a of accounts) {
-    const name = qoderGroupNameFor(a, accounts);
+    const name = qoderGroupNameFor(a);
     if (seenName.has(`qoder:${name}`)) continue;
     seenName.add(`qoder:${name}`);
     want.push({
@@ -2149,7 +2160,7 @@ async function cmdRefreshModels(provider) {
 /** `WorkBuddy: 每日签到` —— 带进度提示跑一轮（WorkBuddy + Qoder 一起）。 */
 async function cmdCheckin() {
   await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: '签到中…' },
+    { location: vscode.ProgressLocation.Notification, title: '账号签到中…' },
     () => performCheckin({ silent: false })
   );
 }
@@ -2193,7 +2204,7 @@ async function cmdSyncGroups(context, provider) {
     qoderAccounts = Array.isArray(st?.accounts) ? st.accounts : [];
   } catch { /* Qoder 挂了不影响 WorkBuddy 分组 */ }
   if (!accounts.length && !qoderAccounts.length) {
-    vscode.window.showWarningMessage('WorkBuddy：还没有账号，先登录再分组。');
+    vscode.window.showWarningMessage('还没有已登录账号，请先登录 WorkBuddy 或 Qoder。');
     return;
   }
 
@@ -2238,9 +2249,11 @@ async function cmdSyncGroups(context, provider) {
   const addedN = (result?.added.length || 0) + (qresult?.added.length || 0);
   const removedN = (result?.removed.length || 0) + (qresult?.removed.length || 0);
   const msg =
-    `已为 ${accounts.length} 个 WorkBuddy 账号` +
-    (qoderAccounts.length ? `、${qoderAccounts.length} 个 Qoder 账号` : '') +
-    '准备好模型分组' +
+    `模型分组已同步：` +
+    [
+      ...(accounts.length ? [`WorkBuddy ${accounts.length} 个`] : []),
+      ...(qoderAccounts.length ? [`Qoder ${qoderAccounts.length} 个`] : []),
+    ].join('、') +
     (addedN ? `（新增 ${addedN} 组）` : '') +
     (removedN ? `（移除 ${removedN} 组）` : '');
 
@@ -2611,8 +2624,12 @@ async function walletOverview(accounts, checkinMap, qoder = null) {
   const qHasRemain = qrows.some((r) => r.credits && typeof r.credits.remain === 'number');
   const qRemain = qrows.reduce((s, r) => s + (typeof r.credits?.remain === 'number' ? r.credits.remain : 0), 0);
   const qPart = `Qoder ${qn} 个账号` + (qHasRemain ? ` · 合计 ${qoderCreditsText(qRemain)} 积分` : '');
+  const titleParts = [
+    ...(accounts.length ? [`WorkBuddy ${wbPart}`] : []),
+    ...(qn ? [qPart] : []),
+  ];
   return vscode.window.showQuickPick(items, {
-    title: qn ? `钱包 · WorkBuddy ${wbPart} · ${qPart}` : `WorkBuddy 钱包 · ${wbPart}`,
+    title: titleParts.length ? `账号钱包 · ${titleParts.join(' · ')}` : '账号钱包',
     placeHolder: '选一个账号看明细，或选下面的操作',
     matchOnDescription: true,
     // 不设 ignoreFocusOut：默认行为就是「点到列表外任何地方就关闭」。
@@ -2630,15 +2647,16 @@ async function walletOverview(accounts, checkinMap, qoder = null) {
  */
 async function showModelRates() {
   let models = [];
+  let workbuddyError = null;
   try {
     models = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Window, title: 'WorkBuddy 读取模型倍率…' },
+      { location: vscode.ProgressLocation.Window, title: '读取模型倍率…' },
       // 用缓存版即可：倍率变化很慢（上游按天调），不值得为它强制拉一次
       () => fetchModels(),
     );
   } catch (e) {
-    vscode.window.showErrorMessage('WorkBuddy：读取模型列表失败 — ' + (e?.message || e));
-    return;
+    workbuddyError = String(e?.message || e);
+    log('读取 WorkBuddy 模型倍率失败：' + workbuddyError);
   }
 
   // Qoder 的倍率（price_factor）也一起列出来 —— 两个平台一视同仁
@@ -2665,9 +2683,13 @@ async function showModelRates() {
   withRate.sort((a, b) => a.credit_multiplier - b.credit_multiplier);
 
   if (!withRate.length && !qRate.length) {
-    vscode.window.showInformationMessage(
-      'WorkBuddy：没有读到模型倍率。代理可能需要重启（旧版代理没有这个字段）。'
-    );
+    if (workbuddyError) {
+      vscode.window.showErrorMessage('读取模型倍率失败 — ' + workbuddyError);
+    } else {
+      vscode.window.showInformationMessage(
+        '没有读到模型倍率。代理可能需要重启（旧版代理没有这个字段）。'
+      );
+    }
     return;
   }
 
@@ -2736,10 +2758,16 @@ async function showModelRates() {
     ? (cheapest === priciest
       ? fmt(cheapest)
       : `最低 ${fmt(cheapest)} · 最高 ${fmt(priciest)}（相差 ${(priciest / (cheapest || 0.01)).toFixed(1)} 倍）`)
-    : `Qoder ${qRate.length} 个模型`;
+    : qRate.length
+      ? `Qoder ${qRate.length} 个模型`
+      : `WorkBuddy ${noRate.length} 个模型，倍率未知`;
 
+  const rateTitleParts = [
+    ...(withRate.length || noRate.length ? [`WorkBuddy ${withRate.length + noRate.length} 个`] : []),
+    ...(qRate.length ? [`Qoder ${qRate.length} 个`] : []),
+  ];
   await vscode.window.showQuickPick(items, {
-    title: `模型积分倍率 · WorkBuddy ${withRate.length} 个` + (qRate.length ? ` + Qoder ${qRate.length} 个` : '') + ' 模型',
+    title: `模型积分倍率 · ${rateTitleParts.join(' + ')} 模型`,
     placeHolder: span,
     matchOnDescription: true,
   });
@@ -2918,7 +2946,7 @@ async function showWallet(context) {
   for (;;) {
     const [snap, qoder] = await Promise.all([
       vscode.window.withProgress(
-        { location: vscode.ProgressLocation.Window, title: 'WorkBuddy 读取账号池…' },
+        { location: vscode.ProgressLocation.Window, title: '读取账号池…' },
         () => refreshPoolSnapshot({ force: true })
       ),
       loadQoderWallet(),
@@ -2927,7 +2955,7 @@ async function showWallet(context) {
 
     if (needCheckin && accounts.length) {
       checkinMap = await vscode.window.withProgress(
-        { location: vscode.ProgressLocation.Window, title: 'WorkBuddy 读取签到状态…' },
+        { location: vscode.ProgressLocation.Window, title: '读取签到状态…' },
         () => fetchCheckinMap()
       ).catch(() => new Map());
       needCheckin = false;
@@ -3196,12 +3224,15 @@ async function promptLoginOnce(context, force = false) {
   await context.globalState.update(PROMPT_KEY, true);
 
   const pick = await vscode.window.showInformationMessage(
-    'WorkBuddy 还没有登录账号。登录后即可在 Copilot Chat 里直接使用 WorkBuddy 的模型。',
-    '立即登录',
+    '还没有登录模型账号。登录 WorkBuddy 或 Qoder 后，即可在 Copilot Chat 中选择对应模型。',
+    '登录 WorkBuddy',
+    '登录 Qoder',
     '不再提示'
   );
-  if (pick === '立即登录') {
+  if (pick === '登录 WorkBuddy') {
     vscode.commands.executeCommand('connect-workbuddy.login');
+  } else if (pick === '登录 Qoder') {
+    vscode.commands.executeCommand('connect-workbuddy.qoderLogin');
   } else if (pick === '不再提示') {
     await cfg.update('hideLoginPrompt', true, vscode.ConfigurationTarget.Global);
   }
@@ -3615,11 +3646,24 @@ function toOpenAIMessages(messages) {
           function: { name: part.name, arguments: JSON.stringify(part.input ?? {}) },
         });
       } else if (part instanceof vscode.LanguageModelToolResultPart) {
-        let content = '';
-        for (const p of part.content) {
-          if (p instanceof vscode.LanguageModelTextPart) content += p.value;
+        let textContent = '';
+        const resultImages = [];
+        for (const p of Array.isArray(part.content) ? part.content : []) {
+          if (p instanceof vscode.LanguageModelTextPart) {
+            textContent += p.value;
+          } else if (isDataPart(p)) {
+            const mime = String(p.mimeType || '');
+            if (mime.toLowerCase().startsWith('image/')) {
+              try {
+                resultImages.push({ mime, b64: Buffer.from(p.data).toString('base64') });
+              } catch { /* 无法读取的图片不阻断整个工具结果 */ }
+            }
+          }
         }
-        toolResults.push({ callId: part.callId, content });
+        toolResults.push({
+          callId: part.callId,
+          content: buildContent(textContent, resultImages),
+        });
       }
     }
 
@@ -3654,6 +3698,25 @@ function toOpenAITools(tools) {
       parameters: t.inputSchema ?? { type: 'object', properties: {} },
     },
   }));
+}
+
+/**
+ * 把流式响应里攒起来的 tool call 一次性上报。
+ *
+ * 正常情况下上游会发 finish_reason；但有些兼容端点会直接以 [DONE]/EOF 收尾。
+ * 两种路径都必须 flush，否则 VS Code 收不到已完整累积的工具调用。
+ */
+function flushPendingToolCalls(pendingToolCalls, progress) {
+  for (const [idx, tc] of pendingToolCalls) {
+    let input = {};
+    try { input = tc.args ? JSON.parse(tc.args) : {}; } catch { input = { _raw: tc.args }; }
+    progress.report(new vscode.LanguageModelToolCallPart(
+      tc.id || `call_${idx}_${Date.now()}`,
+      tc.name,
+      input,
+    ));
+  }
+  pendingToolCalls.clear();
 }
 
 // ── SSE 解析 ──────────────────────────────────────────────────────
@@ -3767,6 +3830,65 @@ function estimateContentTokens(parts) {
   return total;
 }
 
+// ProvideTokenCount 是 Copilot 在请求前用来估算上下文占用的；固定字符比会因
+// 用户语言、工具输出和模型 tokenizer 不同而偏差。用服务端真实 prompt_tokens
+// 做低速校准（与参考 Provider 的 charsPerToken 校准思路相同），按平台隔离。
+const tokenEstimateScales = new Map();
+
+function tokenEstimateScaleFor(platform) {
+  return tokenEstimateScales.get(platform) ?? 1;
+}
+
+function scaleTokenEstimate(estimate, platform) {
+  const n = Number(estimate);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.max(1, Math.ceil(n * tokenEstimateScaleFor(platform)));
+}
+
+function containsImagePart(parts) {
+  if (!Array.isArray(parts)) return false;
+  const ResultPart = vscode.LanguageModelToolResultPart;
+  for (const part of parts) {
+    if (isDataPart(part) && String(part.mimeType || '').toLowerCase().startsWith('image/')) {
+      return true;
+    }
+    if (typeof ResultPart === 'function' && part instanceof ResultPart
+      && containsImagePart(part.content)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function calibrateTokenEstimate(platform, messages, tools, usage) {
+  const actual = Number(usage?.prompt_tokens);
+  if (!Number.isFinite(actual) || actual <= 0 || !Array.isArray(messages)) {
+    return tokenEstimateScaleFor(platform);
+  }
+  // 图片 token 成本依赖上游视觉处理，不能用它反推文本字符比例。
+  if (messages.some((message) => containsImagePart(message?.content))) {
+    return tokenEstimateScaleFor(platform);
+  }
+
+  let estimated = messages.reduce(
+    (sum, message) => sum + estimateContentTokens(message?.content),
+    0,
+  );
+  const openAITools = toOpenAITools(tools);
+  if (openAITools?.length) estimated += estimateTokens(safeJson(openAITools));
+  if (!Number.isFinite(estimated) || estimated <= 0) {
+    return tokenEstimateScaleFor(platform);
+  }
+
+  const clamp = (value) => Math.max(0.5, Math.min(2.5, value));
+  const previous = tokenEstimateScaleFor(platform);
+  const observed = clamp(actual / estimated);
+  const next = clamp(previous * 0.7 + observed * 0.3);
+  tokenEstimateScales.set(platform, next);
+  log(`[${platform}] token 估算校准：${previous.toFixed(2)} → ${next.toFixed(2)}（估算 ${estimated} / 实际 ${actual}）`);
+  return next;
+}
+
 // ── 上下文用量上报 ────────────────────────────────────────────────
 // Copilot Chat 的「上下文窗口 0/1M」进度条靠 provider 上报的 usage 数据驱动。
 // 格式由 Copilot 自己约定（mime = "usage"），参照
@@ -3840,6 +3962,21 @@ function reportThinking(progress, text, runId) {
     thinkingSupported = false;
     log('ThinkingPart 上报失败，本次起禁用：', e?.message || e);
   }
+}
+
+/**
+ * 选出单个 WorkBuddy 分组能看到的 chat 模型。
+ * 账号分组失效时返回空，不把其它账号的模型挂在错误的组名下。
+ */
+function selectWorkBuddyGroupModels(models, accountId = '', region = '') {
+  const chat = (Array.isArray(models) ? models : []).filter((m) => m?.is_media !== true);
+  if (!accountId) return chat;
+  return chat.filter((m) => {
+    const byAccount = m.account_id === accountId || m.account_name === accountId;
+    if (!byAccount) return false;
+    // 老代理没 account_region 时保留旧配置兼容；有区域字段时必须严格匹配。
+    return !region || !m.account_region || m.account_region === region;
+  });
 }
 
 // ── Provider ──────────────────────────────────────────────────────
@@ -3921,28 +4058,12 @@ class WorkBuddyProvider {
       return [];
     }
 
-    let chat = models.filter((m) => m.is_media !== true);
-
-    // 带账号的分组：只保留该账号的模型（workbuddyAccount 可以填 id 或昵称）
-    if (wantAccount) {
-      // ⚠️ 必须连区域一起匹配。`workbuddyAccountId()` 不看区域，同一个 uin
-      //    在国内站和国际站算出来的 id 完全相同 —— 只按 id 过滤会让
-      //    「国内 · 初見」组里出现国际站的模型（反之亦然），用户根本分不清
-      //    哪个模型花哪个区的积分（issue #1）。
-      //    `wantRegion` 为空 = 老配置（没有 workbuddyRegion 字段），退回只按账号匹配。
-      const hit = chat.filter((m) => {
-        const byAccount = m.account_id === wantAccount || m.account_name === wantAccount;
-        if (!byAccount) return false;
-        if (!wantRegion) return true;
-        // 老代理没有 account_region 字段 → 视为与分组同区（保持旧行为）
-        return !m.account_region || m.account_region === wantRegion;
-      });
-      if (hit.length) {
-        chat = hit;
-      } else {
-        // 账号没了（退登/改名）→ 不要把整组清空，退回全部，避免下拉框里凭空少东西
-        log(`分组「${groupName || '?'}」指定的账号 ${wantAccount} 不存在，本组退回全部模型`);
-      }
+    // 带账号的分组必须只显示自己账号的模型。旧行为在账号删除/改名后
+    // 把全账号模型塞进旧组名，虽然列表不空，却会误导用户扣费账号。
+    const chat = selectWorkBuddyGroupModels(models, wantAccount, wantRegion);
+    if (wantAccount && !chat.length) {
+      log(`分组「${groupName || '?'}」指定账号 ${wantAccount} 没有可用模型；请同步模型分组`);
+      return [];
     }
 
     return chat.map((m) => {
@@ -4047,6 +4168,7 @@ class WorkBuddyProvider {
   }
 
   async provideLanguageModelChatResponse(model, messages, options, progress, token) {
+    if (token?.isCancellationRequested) return;
     const url = getProxyUrl() + '/chat/completions';
     const tools = toOpenAITools(options?.tools);
 
@@ -4090,8 +4212,10 @@ class WorkBuddyProvider {
 
     const ac = new AbortController();
     const sub = token.onCancellationRequested(() => ac.abort());
+    if (token.isCancellationRequested) ac.abort();
 
     try {
+      if (token.isCancellationRequested) return;
       const res = await fetch(url, {
         method: 'POST',
         headers: {
@@ -4221,28 +4345,29 @@ class WorkBuddyProvider {
 
           if (choice.finish_reason) {
             endThinkingRun();
-            // 收尾时把累积的工具调用一次性发出
-            for (const [idx, tc] of pendingToolCalls) {
-              let input = {};
-              try { input = tc.args ? JSON.parse(tc.args) : {}; } catch { input = { _raw: tc.args }; }
-              progress.report(new vscode.LanguageModelToolCallPart(
-                tc.id || `call_${idx}_${Date.now()}`,
-                tc.name,
-                input,
-              ));
-            }
-            pendingToolCalls.clear();
+            flushPendingToolCalls(pendingToolCalls, progress);
           }
         }
       }
 
       endThinkingRun();
+      if (token.isCancellationRequested) pendingToolCalls.clear();
+      else flushPendingToolCalls(pendingToolCalls, progress);
 
       // 收尾上报上下文用量（必须在所有 part 之后，Copilot 按顺序消费）
       reportUsage(progress, usageReported);
+      if (!token.isCancellationRequested) {
+        calibrateTokenEstimate('workbuddy', messages, options?.tools, usageReported);
+      }
 
       if (token.isCancellationRequested) log('已取消');
       else log(`完成：正文 ${contentChars} 字符，思考 ${reasoningChars} 字符`);
+    } catch (e) {
+      if (token.isCancellationRequested) {
+        log('请求已取消');
+        return;
+      }
+      throw e;
     } finally {
       sub.dispose();
     }
@@ -4262,12 +4387,12 @@ class WorkBuddyProvider {
       }
     }
 
-    if (typeof text === 'string') return estimateTokens(text);
+    if (typeof text === 'string') return scaleTokenEstimate(estimateTokens(text), 'workbuddy');
     let total = 0;
     try {
       total = estimateContentTokens(text?.content);
     } catch { /* ignore */ }
-    return Math.max(1, total);
+    return Math.max(1, scaleTokenEstimate(total, 'workbuddy'));
   }
 }
 
@@ -4378,13 +4503,9 @@ class QoderProvider {
       log('[qoder] 拉模型失败：' + (e?.message || e));
       return [];
     }
-    let models = Array.isArray(list?.data) ? list.data : [];
-    // 组调用带 id 没拿到模型（账号被删 / 目录失败）→ 退回不带 id，别让整组空白
-    if (!models.length && wantQoderAccount) {
-      try {
-        const fallback = await proxyJson('/qoder/v1/models', { timeout: 30_000 });
-        models = Array.isArray(fallback?.data) ? fallback.data : [];
-      } catch { /* ignore */ }
+    const models = Array.isArray(list?.data) ? list.data : [];
+    if (!models.length && list?.error) {
+      log(`[qoder] 账号 ${wantQoderAccount} 的模型目录不可用：${list.error}`);
     }
     if (!models.length) return [];
 
@@ -4454,6 +4575,7 @@ class QoderProvider {
   }
 
   async provideLanguageModelChatResponse(model, messages, options, progress, token) {
+    if (token?.isCancellationRequested) return;
     const url = baseUrl() + '/qoder/v1/chat/completions';
     const tools = toOpenAITools(options?.tools);
 
@@ -4483,8 +4605,10 @@ class QoderProvider {
 
     const ac = new AbortController();
     const sub = token.onCancellationRequested(() => ac.abort());
+    if (token.isCancellationRequested) ac.abort();
 
     try {
+      if (token.isCancellationRequested) return;
       const res = await fetch(url, {
         method: 'POST',
         headers: {
@@ -4502,6 +4626,27 @@ class QoderProvider {
           ? '\n登录可能已失效：命令面板 → 「Qoder: 登录账号」重新登录。'
           : '';
         throw new Error(`Qoder 返回 HTTP ${res.status}: ${String(msg).slice(0, 500)}${hint}`);
+      }
+
+      // Qoder 可能在本次请求内因 401/403 换到其它账号。代理返回实际账号，
+      // 让余额状态栏跟随真实扣费对象，并告知用户；模型分组本身仍保留用户选择。
+      const actualQoderId = safeDecode(res.headers.get('x-qoder-account-id') || '');
+      const actualQoderName = safeDecode(res.headers.get('x-qoder-account-name') || '');
+      if (actualQoderId) {
+        const requestedQoderId = model.qoderAccount || '';
+        trackQoderAccount(actualQoderId, {
+          force: !!requestedQoderId && requestedQoderId !== actualQoderId,
+        }).catch(() => {});
+        if (requestedQoderId && requestedQoderId !== actualQoderId) {
+          const pair = `${requestedQoderId}\u0000${actualQoderId}`;
+          if (pair !== lastQoderFailoverNotice.pair
+            || Date.now() - lastQoderFailoverNotice.at > FAILOVER_NOTICE_TTL_MS) {
+            lastQoderFailoverNotice = { pair, at: Date.now() };
+            void vscode.window.showWarningMessage(
+              `Qoder 账号暂时不可用，本轮已改用「${actualQoderName || actualQoderId}」继续；实际扣费的是这个账号。`
+            );
+          }
+        }
       }
 
       const pendingToolCalls = new Map();
@@ -4550,37 +4695,39 @@ class QoderProvider {
 
           if (choice.finish_reason) {
             endThinkingRun();
-            for (const [idx, tc] of pendingToolCalls) {
-              let input = {};
-              try { input = tc.args ? JSON.parse(tc.args) : {}; } catch { input = { _raw: tc.args }; }
-              progress.report(new vscode.LanguageModelToolCallPart(
-                tc.id || `call_${idx}_${Date.now()}`,
-                tc.name,
-                input,
-              ));
-            }
-            pendingToolCalls.clear();
+            flushPendingToolCalls(pendingToolCalls, progress);
           }
         }
       }
 
       endThinkingRun();
+      if (token.isCancellationRequested) pendingToolCalls.clear();
+      else flushPendingToolCalls(pendingToolCalls, progress);
       reportUsage(progress, usageReported);
+      if (!token.isCancellationRequested) {
+        calibrateTokenEstimate('qoder', messages, options?.tools, usageReported);
+      }
 
       if (token.isCancellationRequested) log('[qoder] 已取消');
       else log(`[qoder] 完成：正文 ${contentChars} 字符，思考 ${reasoningChars} 字符`);
+    } catch (e) {
+      if (token.isCancellationRequested) {
+        log('[qoder] 请求已取消');
+        return;
+      }
+      throw e;
     } finally {
       sub.dispose();
     }
   }
 
   async provideTokenCount(model, text, token) {
-    if (typeof text === 'string') return estimateTokens(text);
+    if (typeof text === 'string') return scaleTokenEstimate(estimateTokens(text), 'qoder');
     let total = 0;
     try {
       total = estimateContentTokens(text?.content);
     } catch { /* ignore */ }
-    return Math.max(1, total);
+    return Math.max(1, scaleTokenEstimate(total, 'qoder'));
   }
 }
 
@@ -5423,13 +5570,23 @@ function findInstalledLegacyExtension() {
  * @param {Function} fn    命令实现，可以是 async
  */
 function registerCommand(context, id, label, fn) {
+  const sharedAccountCommands = new Set([
+    'connect-workbuddy.showCredits',
+    'connect-workbuddy.checkin',
+    'connect-workbuddy.syncGroups',
+  ]);
+  const commandBrand = id.startsWith('connect-workbuddy.qoder')
+    ? 'Qoder'
+    : sharedAccountCommands.has(id)
+      ? '模型账号'
+      : 'WorkBuddy';
   const disposable = vscode.commands.registerCommand(id, async (...args) => {
     try {
       return await fn(...args);
     } catch (e) {
       log(`命令 ${id} 失败：`, e?.stack || e);
       const pick = await vscode.window.showErrorMessage(
-        `WorkBuddy：${label}失败 — ${e?.message || e}`,
+        `${commandBrand}：${label}失败 — ${e?.message || e}`,
         '显示日志'
       );
       if (pick === '显示日志') output.show();
@@ -5442,7 +5599,7 @@ function registerCommand(context, id, label, fn) {
 
 // ── 激活 / 停用 ───────────────────────────────────────────────────
 async function activate(context) {
-  output = vscode.window.createOutputChannel('WorkBuddy for Copilot');
+  output = vscode.window.createOutputChannel('WorkBuddy + Qoder for Copilot');
   context.subscriptions.push(output);
   extensionContext = context;
 
@@ -5465,7 +5622,7 @@ async function activate(context) {
           vscode.window.showInformationMessage('已发出卸载请求，请重载窗口后使用。');
         } else if (pick === '查看说明') {
           await vscode.env.openExternal(vscode.Uri.parse(
-            'https://github.com/a2689307431/vscode-connect-workbuddy#从-078-及更早版本升级',
+            'https://github.com/a2689307431/copilot-chat-model-bridge#从-078-及更早版本升级',
           ));
         }
       }, () => { /* 用户关掉提示，不处理 */ });
@@ -5635,7 +5792,7 @@ async function activate(context) {
       output.appendLine('检测到 0 个账号 → 触发登录引导');
       await promptLoginOnce(context);
     } else if (n > 0 || qn > 0) {
-      output.appendLine(`已发现 ${n} 个 WorkBuddy 账号${qn ? `、${qn} 个 Qoder 账号` : ''}`);
+      output.appendLine(`已发现 WorkBuddy ${n} 个账号、Qoder ${qn} 个账号`);
       // 有账号了，重置标记，以便账号被删光后还能再弹一次
       await context.globalState.update(PROMPT_KEY, false);
       // 每个账号一个模型分组（写了新组才提示重载，平时静默）

@@ -39,7 +39,15 @@ function makeFakeRes() {
 (async () => {
   const routesUrl = pathToFileURL(path.join(__dirname, '..', 'qoder', 'routes.mjs')).href;
   const { __test__ } = await import(routesUrl);
-  const { normalizeInnerChunk, peekFirstFrame, pumpReplay } = __test__;
+  const { normalizeInnerChunk, peekFirstFrame, pumpReplay, modelCatalogCandidates } = __test__;
+
+  console.log('=== 模型目录必须绑定请求账号 ===');
+  {
+    const accounts = [{ id: 'a', name: '账号 A' }, { id: 'b', name: '账号 B' }];
+    const selected = modelCatalogCandidates('b', accounts);
+    ok('指定账号只返回自己的目录候选', selected.length === 1 && selected[0].id === 'b');
+    ok('指定账号不存在时不退回其它账号', modelCatalogCandidates('missing', accounts).length === 0);
+  }
 
   console.log('=== normalizeInnerChunk：finish_reason 从 delta 提到 choice 上 ===');
   {

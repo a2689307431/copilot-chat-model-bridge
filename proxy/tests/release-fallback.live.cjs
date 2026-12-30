@@ -3,7 +3,7 @@
 const { httpGet, readStreamAll } = require('../../update-net');
 const { parseReleaseAtom, parseExpandedAssets } = require('../../release-parse');
 
-const REPO = 'a2689307431/vscode-connect-workbuddy';
+const REPO = 'a2689307431/copilot-chat-model-bridge';
 const PROXY = process.argv[2] || '';
 
 async function get(url) {
