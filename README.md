@@ -133,8 +133,8 @@ VS Code 视为两个扩展。先卸载 publisher 显示为 `local` 的旧版，�
 
 ### 2. 选模型
 
-打开 Copilot Chat，点模型下拉框，最上面一排是**分组标签**。你现在登了几个 WorkBuddy
-账号就有几组；如果还订阅了 Copilot，自带的模型也在同一排。
+打开 Copilot Chat，点模型下拉框，最上面一排是**分组标签**。你现在登了几个账号就有几组
+（`WorkBuddy · 账号名` / `Qoder · 账号名`）；如果还订阅了 Copilot，自带的模型也在同一排。
 
 ```
 [ 分组标签 ]  WorkBuddy · 个人号    WorkBuddy · 公司号    （有 Copilot 订阅时还有 GPT · Copilot 等）
@@ -266,6 +266,8 @@ WorkBuddy 积分计费
 - 钱包里能看到哪些账号在冷却、还剩几分钟
 - 同一组换号提示 10 分钟内只弹一次
 
+> Qoder 账号目前只在单次请求内按 401/403 换下一个账号，没有跨请求冷却与换号提示。
+
 **所有账号都不可用**时，报错会逐个列出各账号情况，让你一眼分清是限额还是封号：
 
 ```
@@ -276,7 +278,7 @@ WorkBuddy 积分计费
 ### 账号分组从哪来
 
 VS Code 的下拉框只认它自己配置文件里的分组，扩展无法凭空创建。
-所以扩展会往 `chatLanguageModels.json` 写「WorkBuddy · 账号名」这样的条目：
+所以扩展会往 `chatLanguageModels.json` 写「WorkBuddy · 账号名」/「Qoder · 账号名」这样的条目：
 
 - 登录新账号或首次激活时自动同步
 - 也可手动执行 `WorkBuddy: 按账号生成模型分组`（**写完要重载窗口**）
