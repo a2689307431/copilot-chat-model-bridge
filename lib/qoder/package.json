@@ -1,0 +1,11 @@
+{
+  "type": "module",
+  "snapshot": {
+    "repo": "decolua/9router",
+    "commit": "e6214d74f5830fb8f2301cdf449d471031f0e154",
+    "commitDate": "2026-12-22",
+    "license": "MIT",
+    "note": "Qoder 协议层（COSY 签名 / 请求体编码 / 常量）移植自 9router open-sse/shared/qoder/*。原始来源 CLIProxyAPIPlus (MIT) 的 qoder-provider 分支。本目录是快照，不跟随上游自动更新。"
+  },
+  "files": {}
+}

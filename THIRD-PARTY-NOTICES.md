@@ -13,7 +13,9 @@
 
 **被内嵌的文件**：
 
-- `lib/host-heartbeat-AVovVGqY.js`（来自 `dsh-connect-workbuddy@5.31.0`）
+- `lib/host-heartbeat-Djt-MhCQ.js`（来自 `dsh-connect-workbuddy@5.43.12`）
+  - 更早的 `host-heartbeat-MgRABw-P.js`（`5.43.10`）已被替换
+  - 更早的 `host-heartbeat-AVovVGqY.js`（`5.31.0`）已被替换
   - 更早的 `host-heartbeat-WSrMdV6b.js`（`5.21.3`）已被替换
   - 更早的 `host-heartbeat-CQ3ot5-F.js`（`5.20.2`）已被替换
   - 更早的 `host-heartbeat-DFqDsnte.js`（`5.18.2`）已被替换
@@ -52,6 +54,27 @@ Copyright (c) 2026 LaoDing
 ```
 Copyright (c) 2026 Corrine Hu
 ```
+
+**许可**：MIT License
+
+---
+
+## 4. decolua/9router
+
+**用途**：本项目内嵌了其 Qoder 协议实现（COSY 签名、请求体编码、端点常量），
+位于 `lib/qoder/*`，用于接入 Qoder（国内版 / 国际版）模型。
+
+**被内嵌的文件**：
+
+- `lib/qoder/cosy.js`（来自 `decolua/9router` @ `e6214d74f5830fb8f2301cdf449d471031f0e154`，
+  2026-12-22，`open-sse/shared/qoder/cosy.js`，去掉 `uuid` 依赖改用 Node 内置 `crypto.randomUUID`）
+- `lib/qoder/encoding.js`（`open-sse/shared/qoder/encoding.js`，补充 decode 用于本地测试）
+- `lib/qoder/constants.js`（`open-sse/shared/qoder/constants.js` 的精简保留）
+
+**来源链**：9router 的 Qoder 协议层移植自 `kaitranntt/CLIProxyAPIPlus`（MIT）的
+`qoder-provider` 分支（`internal/auth/qoder/*`）。两者的许可均为 MIT。
+
+**版权**：MIT（原仓库未单独列出作者，沿用 MIT License）
 
 **许可**：MIT License
 

@@ -1,8 +1,8 @@
 {
   "name": "vscode-connect-workbuddy",
   "displayName": "Connect WorkBuddy",
-  "description": "把 WorkBuddy 的模型接进 VS Code Copilot Chat 的模型下拉框，支持多账号分组与剩余积分显示（非官方）",
-  "version": "1.0.11",
+  "description": "把 WorkBuddy / Qoder 的模型接进 VS Code Copilot Chat 的模型下拉框，支持多账号分组与剩余积分显示（非官方）",
+  "version": "1.1.0",
   "publisher": "connect-workbuddy",
   "license": "MIT",
   "engines": {
@@ -14,6 +14,7 @@
   ],
   "activationEvents": [
     "onLanguageModelChatProvider:workbuddy",
+    "onLanguageModelChatProvider:qoder",
     "onStartupFinished"
   ],
   "main": "./extension.js",
@@ -28,6 +29,19 @@
               "type": "string",
               "title": "WorkBuddy 账号",
               "markdownDescription": "该分组只显示这个账号的模型。填账号 id 或昵称；留空 = 当前账号。扩展会在「WorkBuddy: 管理账号分组」里自动维护这一项。"
+            }
+          }
+        }
+      },
+      {
+        "vendor": "qoder",
+        "displayName": "Qoder",
+        "configuration": {
+          "properties": {
+            "qoderAccount": {
+              "type": "string",
+              "title": "Qoder 账号",
+              "markdownDescription": "该分组只显示这个账号的模型（账号 id，如 cn:01a2...）。扩展在「按账号生成模型分组」里自动维护这一项。"
             }
           }
         }
@@ -134,6 +148,21 @@
         "command": "connect-workbuddy.showLogs",
         "title": "显示日志",
         "category": "WorkBuddy"
+      },
+      {
+        "command": "connect-workbuddy.qoderLogin",
+        "title": "登录账号",
+        "category": "Qoder"
+      },
+      {
+        "command": "connect-workbuddy.qoderAccounts",
+        "title": "账号管理（切换 / 删除）",
+        "category": "Qoder"
+      },
+      {
+        "command": "connect-workbuddy.qoderCredits",
+        "title": "查看额度",
+        "category": "Qoder"
       }
     ]
   },
@@ -163,9 +192,10 @@
     "test:kde": "node proxy/tests/kde-proxy.test.cjs",
     "test:thinking": "node proxy/tests/thinking-schema.test.cjs",
     "test:selftest": "node proxy/workbuddy-proxy.mjs --selftest",
-    "test": "npm run test:selftest && npm run test:net && npm run test:parse && npm run test:kde && npm run test:thinking && npm run test:thinking-stream && npm run test:convert && npm run test:tokens && npm run test:failover && npm run test:catalog && npm run test:rates && npm run test:mid && npm run test:oauth && npm run test:gateway && npm run test:preset && npm run test:active",
+    "test": "npm run test:selftest && npm run test:net && npm run test:parse && npm run test:kde && npm run test:thinking && npm run test:thinking-stream && npm run test:convert && npm run test:tokens && npm run test:failover && npm run test:catalog && npm run test:rates && npm run test:mid && npm run test:oauth && npm run test:gateway && npm run test:preset && npm run test:active && npm run test:qoder",
     "test:failover": "node proxy/tests/failover-report.test.cjs",
     "test:catalog": "node proxy/tests/catalog-failover.test.cjs",
+    "test:qoder": "node proxy/tests/qoder-protocol.test.cjs && node proxy/tests/qoder-store.test.cjs && node proxy/tests/qoder-stream.test.cjs && node proxy/tests/qoder-tier.test.cjs && node proxy/tests/qoder-checkin.test.cjs",
     "sync:upstream": "node scripts/sync-upstream.mjs",
     "test:rates": "node proxy/tests/credit-multiplier.test.cjs",
     "test:thinking-stream": "node proxy/tests/thinking-stream.test.cjs",

@@ -1,7 +1,7 @@
 # Connect WorkBuddy
 
-> 把 **WorkBuddy / CodeBuddy** 的模型接进 **VS Code Copilot Chat** 的模型下拉框。
-> 每个账号单独成组（`WorkBuddy · 账号名`），和 Copilot 自带的模型组在同一个下拉框里。
+> 把 **WorkBuddy / CodeBuddy**（以及 **Qoder**）的模型接进 **VS Code Copilot Chat** 的模型下拉框。
+> 每个账号单独成组（`WorkBuddy · 账号名` / `Qoder · 账号名`），和 Copilot 自带的模型组在同一个下拉框里。
 
 装好扩展、浏览器里登录一次即可 —— 不用起服务、不用填接口地址、不用手抄模型名，
 也不需要 WorkBuddy 桌面客户端。
@@ -17,8 +17,8 @@
 注册成 Copilot Chat 里的原生模型 —— 所以 `@workspace`、`#file`、Agent 模式、自定义指令、
 MCP 工具全都能照常使用，因为它们用的是 Copilot 自己那一套。
 
-模型在下拉框里**按账号分组**（`WorkBuddy · 账号名`），切换分组即可 ——
-如果你有 Copilot 订阅、本来就有 GPT / Claude 等模型，它们会和 WorkBuddy 的分组并列
+模型在下拉框里**按账号分组**（`WorkBuddy · 账号名` / `Qoder · 账号名`），切换分组即可 ——
+如果你有 Copilot 订阅、本来就有 GPT / Claude 等模型，它们会和这些分组并列
 在同一个下拉框里。
 
 这和「起个 HTTP 服务、让你手动填 baseURL」的同类项目不是一回事：你不需要知道端口，
@@ -43,6 +43,7 @@ MCP 工具全都能照常使用，因为它们用的是 Copilot 自己那一套�
 | **OAuth 登录** | 浏览器点几下完成，凭据自动续期 |
 | **图片输入** | 截图、设计稿可以直接粘贴 |
 | **自动更新** | 扩展自己查 GitHub Release 并安装（不依赖商店） |
+| **Qoder 账号（第二平台）** | 国内版 / 国际版，浏览器授权或 PAT 导入；按账号分组、状态栏跟随余额、签到与模型分组同 WorkBuddy；模型名带倍率，思考档位可选 |
 | **零依赖** | 不需要另装 Node.js，扩展会自己找可用运行时 |
 
 ### 和官方 CodeBuddy 插件的关系
@@ -68,7 +69,7 @@ Copilot 自带的**代码补全**（编辑器里灰色建议，按 Tab 应用）
 本扩展只替换**聊天**用的模型，补全仍然是 Copilot 的。
 
 > 补全和聊天是两套独立的额度：补全是每月固定的免费补全次数，
-> 聊天走 premium requests。本扩展只消耗 WorkBuddy 的积分，不碰 Copilot 的任何额度。
+> 聊天走 premium requests。本扩展只消耗 WorkBuddy / Qoder 的额度，不碰 Copilot 的任何额度。
 
 ## 为什么不在应用市场
 
@@ -82,7 +83,7 @@ Copilot 自带的**代码补全**（编辑器里灰色建议，按 Tab 应用）
 
 ## 安装
 
-**前提**：VS Code **1.116.0+**、已装 **GitHub Copilot Chat**、一个 **WorkBuddy / CodeBuddy 账号**。
+**前提**：VS Code **1.116.0+**、已装 **GitHub Copilot Chat**、一个 **WorkBuddy / CodeBuddy 账号**（Qoder 账号可选）。
 
 > **关于 Copilot 订阅**：本扩展只替换「聊天」用的模型，所以聊天不会消耗 Copilot 的
 > premium requests。但**代码补全**仍然是 Copilot 的（免费额度也够日常用）。
@@ -299,7 +300,7 @@ WorkBuddy · 国际 · 初見
 
 登录后右下角显示**当前所用账号**的剩余积分（如 `2,571 · 193****5767`）。
 
-- 在模型下拉框里切账号/模型的那一刻就跟着换，不用先发一句话
+- 在模型下拉框里切账号/模型的那一刻就跟着换，不用先发一句话（选到 Qoder 的模型就显示那个 Qoder 账号的余额）
 - 悬停看账号名、最近到期时间、有没有积分快过期
 - 点击打开钱包；余额接近 0 时状态栏变黄
 - 默认每 5 分钟刷新（可调或关闭）
@@ -317,14 +318,52 @@ WorkBuddy · 国际 · 初見
 
 > 明细来自上游用量接口，和登录 codebuddy.cn 网页看到的数字一致。
 > 国内站（codebuddy.cn）和国际站（workbuddy.ai）的账号在同一张表里。
+>
+> 总览按平台分区：`WorkBuddy（N 个账号）` 和 `Qoder（N 个账号）` 两个标题对称；
+> Qoder 账号点进去可刷新 / 设为 Qoder 当前账号 / 只签到这个账号 / 复制明细 / 删除；
+> 「登录新账号」会先问登 WorkBuddy 还是 Qoder，还有「Qoder 账号管理」入口。
 
 ## 每日签到
 
-执行 `WorkBuddy: 每日签到`，依次给所有已登录账号签到，结果显示在通知里。
+执行 `WorkBuddy: 每日签到`，依次给所有已登录账号签到（**WorkBuddy 和 Qoder 一起**），结果显示在通知里。
 签到是**幂等**的，今天签过会直接提示「今日已签」。
+
+签到天数只显示**真连签**：国际站直接用上游的连续天数；国内站上游给的是累计（不重置），
+所以由本地签到记录（`vault/checkin-days.json`）自己算连续天数，记录不足时不显示天数、绝不拿累计冒充连签。
 
 想每天自动签：`"connect-workbuddy.autoCheckin": true`
 （每天第一次启动 VS Code 时后台签一次；默认关闭，签到属于计费接口）。
+
+## Qoder（第二平台）
+
+除了 WorkBuddy，扩展还能把 [Qoder](https://qoder.com.cn) 的模型接进同一个下拉框
+（vendor 显示为 `Qoder`）。
+
+**登录**：命令面板 → `Qoder: 登录账号`
+
+- **国内版（qoder.com.cn）** / **国际版（qoder.com）**：点「浏览器授权登录」，在浏览器里确认即可
+- 也可以选「用 Personal Access Token 导入」：在 Qoder 网页 → 设置 → Personal Access Token
+  生成一个 `pt-` 开头的令牌，粘贴进来
+- 账号存在独立的 `vault/qoder/` 里，和 WorkBuddy 账号互不影响
+
+**能做什么**
+
+| 能力 | 说明 |
+|---|---|
+| 模型列表 | 取该账号的实时目录（Qwen4-Max、Qwen3.8、GLM-5.x、Kimi、DeepSeek、MiniMax、Step 等） |
+| 倍率 | 模型名后面带 `×N`（`×0.1`、`×1`…）；tooltip 里还有错峰折扣时段 |
+| 思考档位 | 模型详情页可选该模型**真正支持**的档位（`low` / `medium` / `high` / `xhigh` / `max`；能关思考的模型还多一个「停用」） |
+| 上下文 | 默认直接用最大档（1M；不用手动选，也不按 prompt 大小升档） |
+| 额度 | 状态栏 / 钱包按选中的 Qoder 模型跟随显示**剩余积分**（含签到赠送 / 团队共享，和 WorkBuddy 一样只显示剩余）；`Qoder: 查看额度` 看详情 |
+| 账号 | `Qoder: 账号管理` 切换当前账号或删除；钱包里点 Qoder 账号可刷新 / 设为当前 / 只签到这个账号 / 复制明细 / 删除 |
+| 签到 | 与 WorkBuddy 一起签：`WorkBuddy: 每日签到` / 钱包「一键签到（全部账号）」也会领 Qoder 的每日活动 Credits |
+| 模型分组 | 和 WorkBuddy 一样按账号分组（`Qoder · 昵称`），`WorkBuddy: 按账号生成模型分组` 两个平台一起同步 |
+| 倍率一览 | 钱包 → 「模型积分倍率一览」里也含 Qoder 模型（`price_factor`） |
+
+**已知限制**
+
+- Qoder 的每日活动按「人 × 设备」去重（多账号也不能多领）
+- 上游目录**不下发**最大输出长度，界面里显示的 32000 是本扩展的默认发送上限
 
 ## 自动更新
 
@@ -346,12 +385,15 @@ WorkBuddy · 国际 · 初見
 | `WorkBuddy: 登录账号` | 浏览器登录。可选**国内站** / **国际站（WorkBuddy）** / **国际站（CodeBuddy）** |
 | `WorkBuddy: 切换账号` | 选择默认账号（列表带剩余积分） |
 | `WorkBuddy: 钱包（账号余额）` | 账号池总览 → 单账号明细 |
-| `WorkBuddy: 每日签到` | 给所有账号签到（**两个区域一起**），已签的跳过 |
-| `WorkBuddy: 按账号生成模型分组` | 写入「每账号一组」，需重载窗口 |
+| `WorkBuddy: 每日签到` | 给所有账号签到（**WorkBuddy 两个区域 + Qoder 一起**），已签的跳过 |
+| `WorkBuddy: 按账号生成模型分组` | 写入「每账号一组」（WorkBuddy + Qoder 一起），需重载窗口 |
 | `WorkBuddy: 刷新模型列表` | 权限或模型清单变化后重新拉取 |
 | `WorkBuddy: 检查更新` | 立即查询新版本 |
 | `WorkBuddy: 重置更新检查计时` | 清掉「每天只查一次」的计时（排查用） |
 | `WorkBuddy: 显示日志` | 打开输出面板 |
+| `Qoder: 登录账号` | 浏览器授权（国内版 / 国际版）或粘贴 PAT |
+| `Qoder: 账号管理（切换 / 删除）` | 选择当前 Qoder 账号，或删除账号 |
+| `Qoder: 查看额度` | 当前账号的剩余积分与到期时间 |
 
 ## 设置
 
@@ -394,6 +436,7 @@ VS Code Copilot Chat
         ↓
    国内站 copilot.tencent.com / www.codebuddy.cn
    国际站 www.workbuddy.ai / www.codebuddy.ai
+   Qoder   gateway.qoder.com.cn / api3.qoder.sh
 ```
 
 扩展在后台启动一个**只监听本机**的小代理，由它负责登录、凭据刷新、多账号调度和请求转发。
@@ -411,6 +454,8 @@ VS Code Copilot Chat
 | 内容 | 位置 |
 |---|---|
 | 登录凭据 | `<globalStorage>/vault/<区域>/*.json`（明文 token，POSIX 0600） |
+| Qoder 账号 | `<globalStorage>/vault/qoder/accounts.json`（同上，独立目录） |
+| 签到日期（算连签） | `<globalStorage>/vault/checkin-days.json`（每个账号已签的日期，留 120 天） |
 | 设备标识 | `<globalStorage>/dsh-home/.workbuddy-device.json`（64 字符随机盐，**不是凭据**） |
 | 模型分组 | `<userDataDir>/chatLanguageModels.json`（改动前留备份） |
 | 扩展状态 | `state.vscdb`（登录提示开关、自动签到日期、更新计时） |
@@ -548,13 +593,28 @@ VS Code Copilot Chat
 
 > 提 issue 时请附上输出面板内容、`workbuddy-update.log`（如果是更新问题）和 VS Code 版本。
 
+### 模型下拉框里没有 Qoder
+
+1. 执行 `Qoder: 登录账号` 完成授权；登录成功后模型列表会自动刷新
+2. 没登过 Qoder 账号时，下拉框里不会出现 `Qoder` 组（没账号就不列模型）
+3. 组名形如 `Qoder · 昵称`；第一次生成分组后要**重载窗口**才会出现
+4. `WorkBuddy: 显示日志` 里搜 `[qoder]` 看有没有报错
+
+### Qoder 的思考档位 / 上下文怎么算
+
+- **思考档位**：只列该模型目录里声明的档位（如 `low / medium / xhigh`）。选「停用」即关闭思考；
+  少数模型不能关思考（如 GLM-5.3），这时会降到它的最低档
+- **上下文**：默认直接用最大档（200K / 400K / 1M 里取最大；不用手动选，也不按 prompt 大小升档）
+- **倍率**：模型名后的 `×N` 是官方的 `price_factor`，同一句话不同模型扣的额度可以差 10 倍以上
+
 ---
 
 ## 隐私
 
-- 对话内容只在**你、VS Code 与 WorkBuddy 服务端**之间传输
+- 对话内容只在**你、VS Code 与 WorkBuddy / Qoder 服务端**之间传输
 - **不做任何遥测**，没有统计、没有埋点、不上报数据
 - 凭据存在本机 `globalStorage/vault/`，POSIX 上目录 `0700`、文件 `0600`
+  （Qoder 账号在 `vault/qoder/`）
 - 设备标识是 64 字符随机盐（**不是凭据**），**不会往家目录写任何文件**
 - 若机器上原本有 `~/.dsh`，扩展会**只读**它来补齐缺失账号，之后不再读写
 - 自动更新只连接 `api.github.com`（查版本号）和 `github.com`（下载），不上传本地信息。
@@ -566,10 +626,10 @@ VS Code Copilot Chat
 
 ## 免责声明
 
-本项目**非官方**，与腾讯、WorkBuddy、CodeBuddy 无任何关联。
+本项目**非官方**，与腾讯、WorkBuddy、CodeBuddy 以及 Qoder 均无任何关联。
 
 - 仅供学习与研究
-- 使用非官方客户端访问服务**可能违反 WorkBuddy 服务条款**，存在账号受限风险
+- 使用非官方客户端访问服务**可能违反服务条款**，存在账号受限风险
 - 请使用**你自己的**账号与订阅
 - 因使用本项目造成的任何后果由使用者自行承担
 
@@ -582,6 +642,8 @@ VS Code Copilot Chat
 | `dsh-connect-workbuddy`（LaoDing） | MIT | **内嵌 `lib/host-heartbeat-*.js`**，调用其中的 `prepareChatBody` / `perturbChannelFingerprints`。这是能与上游稳定通信的关键 |
 | `Sliverkiss/workbuddy2api` | MIT | 上游协议细节（基址选择、强制流式、CLI 形态请求头）的参考 |
 | `corrinehu/dsh-workbuddy-connect` | MIT | 本地代理入站加固（回环校验、随机端口、随机 secret）与错误映射设计 |
+| `decolua/9router` | MIT | Qoder 协议层（COSY 签名 / 请求体编码 / 端点常量）的移植来源，见 `lib/qoder/` |
+| `shuishuipingan/qoder2api-hub` | MIT | Qoder 设备授权参数、token 刷新、额度字段、思考档位归一化与计费归因字段的行为参考 |
 
 内嵌模块是**原样再分发**（仅在文件头追加归属说明），文件头保留了原始版权声明，请勿删除。
 当前版本与 sha256 记录在 `lib/package.json`。

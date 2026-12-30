@@ -40,6 +40,8 @@ const UPDATE_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
 // activate() 里赋值的扩展上下文（checkForUpdates 需要读写 globalState）
 let extensionContext = null;
+// Qoder provider 的引用：钱包里切换 Qoder 账号后要 fire 一次 onDidChange（刷新模型列表）
+let qoderProviderRef = null;
 // 最近一次查更新失败的原因（用于给用户更准的提示，而不是一句「网络问题」）
 let lastUpdateError = '';
 // 已知的新版本号；非空时状态栏会加个提示
@@ -564,33 +566,29 @@ function localDayKey(d = new Date()) {
 }
 
 /**
- * 签到天数的文案。
+ * 签到天数的文案 —— 只显示**真连签**，不显示累计。
  *
- * ⚠️ **不能一律写「连签 N 天」**（2026-12-27 用户发现）：
- *    实测国内站 4 个账号的 `streak_days` **恒等于** `cumulative_days`
- *    （32/32、36/36、31/31、40/40），`checkin_dates` 还是空数组 ——
- *    也就是说国内端**不重置连签**，那个数字实际是「累计天数」。
- *    国际站才是真的连签（streak=2、cumulative=8、checkin_dates 有 8 个日期）。
- *
- *    所以按两个数判断：
- *      · 两者不等 → 「连签 X 天 · 累计 Y 天」（国际站这种真连签）
- *      · 两者相等 → 「累计 N 天」（国内站 —— 说「连签」会被用户质疑）
- *      · 老代理 / 兜底没 cumulativeDays → 「已签 N 天」（不误导）
+ * 用户 2026-12-30 明确：「累签就是累签，连签就是连签」「没办法算连签的就不要连签了」。
+ *   · 国际站：上游 streak_days 是真连签（streak != cumulative_days）→ 直接用。
+ *   · 国内站：上游 streak_days 恒等于 cumulative_days（不重置）→ 那是累计，**不能**
+ *     当连签显示。改用本地签到记录算的 `localStreakDays`（proxy/checkin-days.mjs）。
+ *   · 本地记录刚启用（只有今天一条）→ localStreakDays = 0 → 不显示天数。
+ *   · Qoder：没有 streak 字段，同样用 localStreakDays。
  */
 function checkinDaysLabel(ck) {
   if (!ck) return '';
   const streak = Number(ck.streakDays) || 0;
   const cum = Number(ck.cumulativeDays) || 0;
-  if (cum > 0 && streak > 0 && streak !== cum) return `连签 ${streak} 天 · 累计 ${cum} 天`;
-  if (cum > 0) return `累计 ${cum} 天`;
-  if (streak > 0) return `已签 ${streak} 天`;
+  if (streak > 0 && cum > 0 && streak !== cum) return `连签 ${streak} 天`;
+  const local = Number(ck.localStreakDays) || 0;
+  if (local > 0) return `连签 ${local} 天`;
   return '';
 }
 
 /** 跑一轮签到并汇报。silent = 不弹窗（自动签到用）。 */
 async function performCheckin({ silent = false, ids = null, region = null } = {}) {
   if (checkinRunning) {
-    if (!silent) vscode.window.showInformationMessage('WorkBuddy：正在签到中，请稍候');
+    if (!silent) vscode.window.showInformationMessage('正在签到中，请稍候');
     return null;
   }
   checkinRunning = true;
@@ -616,18 +614,37 @@ async function doCheckin({ silent = false, ids = null, region = null } = {}) {
       results.push({ ...x, region: s.value.region });
     }
   }
-  // 一个区域都没签成 → 把错误抛给上层
-  if (!results.length && errors.length === targets.length) throw errors[0];
+
+  // ── Qoder（第二平台）：一键签到 = 两个平台一起签 ────────────────
+  // 只在「全部账号」签到（没传 ids / region）时带上 Qoder；
+  // 「只签这个 WorkBuddy 账号」的局部操作不该动 Qoder。
+  let qoderResults = [];
+  if (!ids && !region) {
+    try {
+      const q = await postQoderCheckin();
+      qoderResults = (Array.isArray(q?.results) ? q.results : []).map((r) => ({ ...r, platform: 'qoder' }));
+    } catch (e) {
+      // 没登录 Qoder 账号时 404 —— 不算失败
+      if (!/没有 Qoder 账号|404|not found/i.test(String(e?.message || e))) {
+        log('[qoder] 签到失败：' + (e?.message || e));
+      }
+    }
+  }
+
+  // 一个区域都没签成 → 把错误抛给上层（但 Qoder 可能有结果）
+  if (!results.length && errors.length === targets.length && !qoderResults.length) throw errors[0];
+  results.push(...qoderResults);
 
   const claimed = results.filter((r) => r.result === 'CLAIMED');
   const already = results.filter((r) => r.result === 'ALREADY');
-  const failed = results.filter((r) => r.result !== 'CLAIMED' && r.result !== 'ALREADY');
+  const failed = results.filter((r) => r.result !== 'CLAIMED' && r.result !== 'ALREADY' && r.result !== 'NONE');
 
   output.appendLine(
     `签到：成功 ${claimed.length}，已签 ${already.length}` + (failed.length ? `，失败 ${failed.length}` : '')
   );
   for (const r of results) {
-    output.appendLine(`  ${r.name || r.id}: ${r.result}${r.credit ? ' +' + r.credit : ''} ${r.message || ''}`);
+    const plat = r.platform === 'qoder' ? 'Qoder' : 'WorkBuddy';
+    output.appendLine(`  [${plat}] ${r.name || r.id}: ${r.result}${r.credit ? ' +' + r.credit : ''} ${r.message || ''}`);
   }
 
   if (claimed.length) {
@@ -638,9 +655,10 @@ async function doCheckin({ silent = false, ids = null, region = null } = {}) {
   if (!silent) {
     const detail = results.length
       ? results.map((r) => {
-        const days = checkinDaysLabel(r.status);
+        const days = checkinDaysLabel(r.status || r);
         const streak = days ? `（${days}）` : '';
-        return `${r.name || r.id}：${r.message || r.result}${streak}`;
+        const plat = r.platform === 'qoder' ? 'Qoder' : 'WorkBuddy';
+        return `${plat} · ${r.name || r.id}：${r.message || r.result}${streak}`;
       }).join('\n')
       : '还没有登录任何账号。';
 
@@ -652,14 +670,14 @@ async function doCheckin({ silent = false, ids = null, region = null } = {}) {
 
     if (!results.length) {
       await vscode.window.showInformationMessage(
-        'WorkBuddy：还没有登录账号，先执行「WorkBuddy: 登录账号」',
+        '还没有登录账号，先执行「WorkBuddy: 登录账号」或「Qoder: 登录账号」',
         { modal: true, detail }
       );
     } else if (failed.length && !claimed.length && !already.length) {
       // 全失败是异常，保留对话框引人注意，但明细走 toast 的按钮
       void vscode.window
         .showErrorMessage(
-          `WorkBuddy：${failed.length} 个账号签到失败`,
+          `${failed.length} 个账号签到失败`,
           '查看详情',
           '显示日志'
         )
@@ -674,12 +692,16 @@ async function doCheckin({ silent = false, ids = null, region = null } = {}) {
       // 累加所有账号的签到收益 —— 早先只取 claimed[0].credit，
       // 4 个账号各 +100 时会显示「+100」，看着像总数，是误导。
       const totalGain = claimed.reduce((sum, r) => sum + (Number(r.credit) || 0), 0);
+      // 两个平台一起签 → 通知不再写死 WorkBuddy；有跨平台时补一句平台分布
+      const wbN = claimed.filter((r) => r.platform !== 'qoder').length;
+      const qdN = claimed.filter((r) => r.platform === 'qoder').length;
+      const platPart = wbN && qdN ? `（WorkBuddy ${wbN} 个 · Qoder ${qdN} 个）` : '';
       const headline = claimed.length
-        ? `WorkBuddy：签到成功 ${claimed.length} 个账号` +
+        ? `签到成功 ${claimed.length} 个账号${platPart}` +
           (totalGain > 0 ? `，+${totalGain} 积分` : '')
         : failed.length
-          ? `WorkBuddy：${failed.length} 个账号签到失败`
-          : 'WorkBuddy：今天已经签过了';
+          ? `${failed.length} 个账号签到失败`
+          : '今天已经签过了';
       // 非阻塞 toast —— 不挡住用户，明细点「详情」再看
       void vscode.window.showInformationMessage(headline, '详情').then((pick) => {
         if (pick === '详情') {
@@ -700,7 +722,7 @@ const AUTO_CHECKIN_KEY = 'autoCheckinDay';
 async function maybeAutoCheckin(context) {
   const cfg = vscode.workspace.getConfiguration(SECTION);
   if (cfg.get('autoCheckin') !== true) return null;
-  if ((await checkAccountCount()) <= 0) return null;
+  if ((await checkAccountCount()) <= 0 && (await qoderAccountCount()) <= 0) return null;
 
   const day = localDayKey();
   if (context.globalState.get(AUTO_CHECKIN_KEY) === day) {
@@ -745,7 +767,7 @@ async function maybeAutoCheckin(context) {
     await context.globalState.update(AUTO_CHECKIN_KEY, day);
     if (out.claimed.length) {
       const names = out.claimed.map((r) => r.name || r.id).join('、');
-      vscode.window.showInformationMessage(`WorkBuddy：已自动签到（${names}）`);
+      vscode.window.showInformationMessage(`已自动签到（${names}）`);
     }
     return out;
   } catch (e) {
@@ -770,6 +792,8 @@ let creditsInFlightKey; // 上面那个请求是给 `区域:账号` 发的
 // 状态栏正在跟踪的账号。null = 用代理侧该区域的「当前账号」
 let trackedAccountId = null;
 let trackedRegion = 'cn';
+// 状态栏跟的是哪个平台（下拉框选到哪个平台的模型就显示哪个平台的余额）
+let trackedPlatform = 'workbuddy'; // 'workbuddy' | 'qoder'
 
 // 账号池快照：状态栏 tooltip 和钱包都用它，省得每次点开都重新问上游
 let poolSnapshot = { at: 0, accounts: [], total: null, partial: false, error: null };
@@ -938,6 +962,8 @@ function setStatusBar(state, text, tooltip, command = 'connect-workbuddy.showCre
 
 /** 刷新状态栏上的积分。失败也不弹窗，只把状态栏变红。 */
 function refreshCreditsStatus({ quiet = false, force = false } = {}) {
+  // 下拉框选的是 Qoder 的模型 → 状态栏显示 Qoder 账号的余额（另一个分支）
+  if (trackedPlatform === 'qoder') return refreshQoderCreditsStatus({ quiet, force });
   const wantAccount = trackedAccountId || null;
   const wantRegion = normRegion(trackedRegion);
   const key = `${wantRegion}:${wantAccount || ''}`;
@@ -1038,12 +1064,86 @@ function refreshCreditsStatus({ quiet = false, force = false } = {}) {
  */
 function trackAccount(accountId, { force, region = null } = {}) {
   const nextRegion = region ? normRegion(region) : (accountId ? regionOfAccount(accountId) : trackedRegion);
-  const changed = (accountId || null) !== trackedAccountId || nextRegion !== trackedRegion;
+  const changed = trackedPlatform !== 'workbuddy' || (accountId || null) !== trackedAccountId || nextRegion !== trackedRegion;
   if (!changed && force !== true) return Promise.resolve(null);
+  trackedPlatform = 'workbuddy';
   trackedAccountId = accountId || null;
   trackedRegion = nextRegion;
   const doForce = force === undefined ? changed : force === true;
   return refreshCreditsStatus({ force: doForce });
+}
+
+/**
+ * 状态栏切到某个 Qoder 账号（下拉框选了 Qoder 的模型 → 显示这个账号的余额）。
+ * `force` 三态与 trackAccount 相同。accountId 为空 = 用 Qoder 的当前账号。
+ */
+function trackQoderAccount(accountId, { force } = {}) {
+  const changed = trackedPlatform !== 'qoder' || (accountId || null) !== trackedAccountId;
+  if (!changed && force !== true) return Promise.resolve(null);
+  trackedPlatform = 'qoder';
+  trackedAccountId = accountId || null;
+  const doForce = force === undefined ? changed : force === true;
+  return refreshCreditsStatus({ force: doForce });
+}
+
+/**
+ * 状态栏显示 Qoder 账号的余额（下拉框选了 Qoder 模型，或启动时读到）。
+ * 走 `/qoder/credits?id=`（不带 id = Qoder 当前账号）。
+ */
+function refreshQoderCreditsStatus({ quiet = false, force = false } = {}) {
+  const wantAccount = trackedAccountId || null;
+  const key = `qoder:${wantAccount || ''}`;
+  if (creditsInFlight && creditsInFlightKey === key) return creditsInFlight;
+  creditsInFlightKey = key;
+  const task = (async () => {
+    try {
+      const q = await proxyJson('/qoder/credits' + (wantAccount ? '?id=' + encodeURIComponent(wantAccount) : ''), { timeout: 20_000 });
+      // 请求期间用户又切了账号 → 这次结果已过时，丢掉
+      if (`qoder:${trackedPlatform === 'qoder' ? (trackedAccountId || '') : ''}` !== key) return null;
+      // 没有指定账号（旧的无组模型值）→ 用响应里的账号补上
+      if (!trackedAccountId && q.accountId) trackedAccountId = q.accountId;
+      const remain = Number(q.remain);
+      if (!Number.isFinite(remain)) {
+        setStatusBar('error', '$(warning) Qoder 积分 ?', '没读到 Qoder 余额（点这里看详情）');
+        return null;
+      }
+      const name = q.accountName || q.accountId || 'Qoder 账号';
+      const num = qoderCreditsText(remain);
+      // 只显示剩余积分（对齐 WorkBuddy：不展示总量/分项）
+      const tipParts = [`**${num}** Credits · \`${name}\``];
+      if (q.expiresAt) {
+        const days = calendarDaysUntil(new Date(Number(q.expiresAt)).toISOString());
+        if (Number.isFinite(days)) {
+          const when = days <= 0 ? '今天' : `${days} 天后`;
+          tipParts.push(`${days <= 7 ? '⚠️ ' : ''}${when}额度到期`);
+        }
+      }
+      tipParts.push('_点击打开钱包_');
+      const tip = new vscode.MarkdownString(tipParts.join('\n\n'));
+      const shortName = shortenAccountName(name);
+      setStatusBar(remain <= 0 ? 'warn' : 'ok',
+        shortName ? `$(credit-card) ${num} · ${shortName}` : `$(credit-card) ${num}`, tip);
+      if (!quiet) log(`Qoder 积分刷新：${num}（${name}）`);
+      return q;
+    } catch (e) {
+      const msg = String(e?.message || e);
+      if (/没有 Qoder 账号|没有 Qoder|ECONNREFUSED|fetch failed/i.test(msg)) {
+        if (statusBar) statusBar.hide();
+        if (!quiet) log('Qoder 积分不可用：' + msg);
+        return null;
+      }
+      setStatusBar('error', '$(warning) Qoder 积分 ?', '读不到 Qoder 余额：' + msg);
+      if (!quiet) log('Qoder 积分刷新失败：' + msg);
+      return null;
+    } finally {
+      if (creditsInFlightKey === key) {
+        creditsInFlight = null;
+        creditsInFlightKey = undefined;
+      }
+    }
+  })();
+  creditsInFlight = task;
+  return task;
 }
 
 // ── 感知「用户在模型下拉框里选了哪个模型」───────────────────────────
@@ -1151,6 +1251,34 @@ function readSelectedModels(context) {
         } catch { continue; }
         if (!row?.value) continue;
         const raw = String(row.value).trim();
+
+        // Qoder 的模型 id 是裸 id（没有 @accountId| 后缀），标识符形如
+        //   qoder/Qoder · 昵称/<modelId>   （按账号分组后）
+        //   qoder/<modelId>                （无分组的老值）
+        // 账号靠**组名**反查 chatLanguageModels.json 里的 qoderAccount。
+        if (/^qoder\//.test(raw)) {
+          const rest = raw.slice('qoder/'.length).trim();
+          const cut = rest.lastIndexOf('/');
+          const groupName = cut >= 0 ? rest.slice(0, cut).trim() : '';
+          const model = (cut >= 0 ? rest.slice(cut + 1) : rest).trim();
+          if (!model) continue;
+          let accountId = '';
+          if (groupName) {
+            try {
+              const ent = readModelsConfig(modelsConfigPath(context))
+                .find((g) => g && g.vendor === 'qoder' && g.name === groupName);
+              accountId = String(ent?.qoderAccount || '');
+            } catch { /* ignore */ }
+          }
+          out.set(key, {
+            platform: 'qoder',
+            accountId,
+            model,
+            label: groupName.replace(/^Qoder\s*·?\s*/, '').trim(),
+          });
+          continue;
+        }
+
         // 形如 workbuddy/WorkBuddy · 账号名/@<accountId>|<modelId>
         //   或 workbuddy/WorkBuddy · 国内 · 账号名/@<region>:<accountId>|<modelId>
         const m = ACCOUNT_MODEL_SUFFIX_RE.exec(raw);
@@ -1161,6 +1289,7 @@ function readSelectedModels(context) {
         const label = head.replace(/^[^/]*\/\s*WorkBuddy\s*·?\s*/, '').replace(/\/\s*$/, '').trim();
         const picked = modelIdFromMatch(m);
         out.set(key, {
+          platform: 'workbuddy',
           region: picked.region,
           accountId: picked.accountId,
           model: picked.model.trim(),
@@ -1204,7 +1333,8 @@ function pollSelectedModel(context) {
   const now = readSelectedModels(context);
   // ⚠️ 区域必须进签名：同一 uin 在国内站/国际站是两个账号，但 accountId 相同，
   //    只用 accountId 会认为「没变」而跳过跟随（issue #1）。
-  const sigOf = (v) => (v ? `${v.region || ''}:${v.accountId}|${v.model}` : '');
+  // 平台也进签名（qoder 的模型 id 形态和 workbuddy 不同）。
+  const sigOf = (v) => (v ? `${v.platform || 'workbuddy'}:${v.region || ''}:${v.accountId}|${v.model}` : '');
 
   // 找出这次真正变化的入口（可能有多个 key 同时被写，取第一个有内容的）
   //
@@ -1242,10 +1372,18 @@ function pollSelectedModel(context) {
   selectedModelSig = sig;
   if (!changed) return;
 
+  // 下拉框切到 Qoder 的模型 → 状态栏跟着显示那个 Qoder 账号的余额
+  if ((changed.platform || 'workbuddy') === 'qoder') {
+    if (trackedPlatform === 'qoder' && (changed.accountId || null) === (trackedAccountId || null)) return;
+    log(`下拉框切到 Qoder 账号 ${changed.accountId || '(当前)'}（${changed.label || '?'}）`);
+    trackQoderAccount(changed.accountId || null, { force: false }).catch(() => {});
+    return;
+  }
+
   // 已经是这个账号在跟踪了，不用重复请求。
   // 连区域一起比：同 uin 两区同 id，只比 id 会把「切到国际版同名账号」当成没变化。
   const changedRegion = changed.region || regionOfAccount(changed.accountId);
-  if (changed.accountId === trackedAccountId && changedRegion === trackedRegion) return;
+  if (trackedPlatform === 'workbuddy' && changed.accountId === trackedAccountId && changedRegion === trackedRegion) return;
   log(`下拉框切到账号 ${changed.accountId}（${changed.label || '?'}，${changedRegion}）`);
   trackAccount(changed.accountId, { force: false, region: changedRegion }).catch(() => {});
 }
@@ -1370,20 +1508,28 @@ function seedTrackedAccountFromSelection(context) {
       // 没按名字匹配到就取第一个有值的（键名将来变了也不至于失效）
       picked = [...map.values()][0] || null;
     }
-    if (!picked?.accountId) return false;
+    if (!picked) return false;
+    const pickedPlatform = picked.platform === 'qoder' ? 'qoder' : 'workbuddy';
+    // Qoder 的旧值（无分组）可能没有 accountId → 仍可跟踪（用 Qoder 当前账号）
+    if (!picked.accountId && pickedPlatform !== 'qoder') return false;
 
     // 同步设置，不走 trackAccount（那个会触发 refreshCreditsStatus，
     // 而我们就是想让它用这个账号去取）
-    trackedAccountId = picked.accountId;
+    trackedPlatform = pickedPlatform;
+    trackedAccountId = picked.accountId || null;
     // 区域也要跟上：账号可能在 global，用 cn 去查必然 404。
     // 优先用模型 id 前缀里的区域（同 uin 两区同 id 时，快照里查出来的不可靠），
     // 其次才查 poolSnapshot（调用点在 refreshPoolSnapshot 之后，通常已就绪）。
-    trackedRegion = regionOfAccount(picked.accountId, picked.region);
-    log(`启动时跟随下拉框选中账号：${picked.accountId}（${picked.label || '?'}，${trackedRegion}）`);
+    if (pickedPlatform === 'workbuddy') {
+      trackedRegion = regionOfAccount(picked.accountId, picked.region);
+    }
+    log(`启动时跟随下拉框选中账号：${picked.accountId || '(当前)'}（${picked.label || '?'}，${pickedPlatform}）`);
 
     // 同时把监听器的基线对齐，避免它随后又把状态「改回」别的账号。
-    // ⚠️ 格式必须和 sigOf() 一致（含区域），否则第一轮就误判为「有变化」。
-    selectedModelSig = `${picked.region || trackedRegion}:${picked.accountId}|${picked.model}`;
+    // ⚠️ 格式必须和 sigOf() 一致（含平台/区域），否则第一轮就误判为「有变化」。
+    selectedModelSig = pickedPlatform === 'qoder'
+      ? `qoder::${picked.accountId || ''}|${picked.model}`
+      : `workbuddy:${picked.region || trackedRegion}:${picked.accountId}|${picked.model}`;
     return true;
   } catch (e) {
     log('启动时读取选中模型失败：' + (e?.message || e));
@@ -1450,14 +1596,18 @@ function startSelectedModelWatch(context) {
     // 取值用「当前跟踪的账号」+ 该入口记录的 model；两者都没有就留空。
     let baseModel = '';
     let baseRegion = trackedRegion;
+    let basePlatform = trackedPlatform;
     for (const [, v] of init) {
-      if (v && v.accountId === trackedAccountId) {
+      if (v && v.accountId === trackedAccountId && (v.platform || 'workbuddy') === trackedPlatform) {
         baseModel = v.model || '';
         baseRegion = v.region || trackedRegion;
+        basePlatform = v.platform || 'workbuddy';
         break;
       }
     }
-    selectedModelSig = trackedAccountId ? `${baseRegion}:${trackedAccountId}|${baseModel}` : '';
+    selectedModelSig = trackedAccountId
+      ? `${basePlatform}:${basePlatform === 'qoder' ? '' : baseRegion}:${trackedAccountId}|${baseModel}`
+      : '';
     log(`模型选择监听：基线已建立（跟踪 ${trackedAccountId || '无'}）`);
   } catch (e) {
     log('建立模型选择基线失败：' + (e?.message || e));
@@ -1763,6 +1913,92 @@ async function autoSyncGroups(context, { silent = true } = {}) {
   return result;
 }
 
+// ── Qoder 账号分组（与 WorkBuddy 的 chatLanguageModels.json 分组同一套机制）──
+const QODER_GROUP_PREFIX = 'Qoder';
+
+function qoderGroupNameFor(account, allAccounts) {
+  const badge = account.region === 'intl' ? '国际' : '国内';
+  const nick = String(account.name || account.id || '').trim();
+  const pool = Array.isArray(allAccounts) ? allAccounts : [];
+  const multiRegion = pool.some((a) => (a.region === 'intl') !== (account.region === 'intl'));
+  return multiRegion
+    ? `${QODER_GROUP_PREFIX} · ${badge} · ${nick}`
+    : `${QODER_GROUP_PREFIX} · ${nick}`;
+}
+
+function isOurQoderGroup(g) {
+  return g && g.vendor === 'qoder' && typeof g.name === 'string' && g.name.startsWith(QODER_GROUP_PREFIX);
+}
+
+function hasQoderAccountGroups(context) {
+  const file = modelsConfigPath(context);
+  if (!file) return false;
+  return readModelsConfig(file).some(isOurQoderGroup);
+}
+
+function syncQoderAccountGroups(context, accounts) {
+  const file = modelsConfigPath(context);
+  if (!file) throw new Error('找不到 chatLanguageModels.json 的位置');
+
+  const list = readModelsConfig(file);
+  const others = list.filter((g) => !isOurQoderGroup(g));
+
+  const want = [];
+  const seenName = new Set(others.map((g) => `${g.vendor}:${g.name}`));
+  for (const a of accounts) {
+    const name = qoderGroupNameFor(a, accounts);
+    if (seenName.has(`qoder:${name}`)) continue;
+    seenName.add(`qoder:${name}`);
+    want.push({
+      name,
+      vendor: 'qoder',
+      qoderAccount: a.id,
+      qoderRegion: a.region === 'intl' ? 'intl' : 'cn',
+    });
+  }
+
+  const before = new Set(list.filter(isOurQoderGroup).map((g) => g.name));
+  const after = new Set(want.map((g) => g.name));
+  const added = [...after].filter((n) => !before.has(n));
+  const removed = [...before].filter((n) => !after.has(n));
+  const kept = [...after].filter((n) => before.has(n));
+
+  const next = [...others, ...want];
+  const changed = JSON.stringify(next) !== JSON.stringify(list);
+  if (changed) writeModelsConfig(file, next);
+  return { added, removed, kept, changed, file };
+}
+
+/** Qoder 账号分组同步（不弹窗；启动 / 登录后调用）。 */
+async function autoSyncQoderGroups(context, { silent = true } = {}) {
+  let accounts = [];
+  try {
+    const st = await proxyJson('/qoder/status', { timeout: 10_000 });
+    accounts = Array.isArray(st?.accounts) ? st.accounts : [];
+  } catch (e) {
+    if (!silent) throw e;
+    log('[qoder] 分组同步跳过（读不到账号）：' + (e?.message || e));
+    return null;
+  }
+  if (!accounts.length) return null;
+
+  let result;
+  try {
+    result = syncQoderAccountGroups(context, accounts);
+  } catch (e) {
+    log('[qoder] 分组同步失败：' + (e?.message || e));
+    return null;
+  }
+  if (result.added.length || result.removed.length) {
+    output.appendLine(
+      `Qoder 分组已同步：+${result.added.length} -${result.removed.length}（共 ${accounts.length} 组）`
+    );
+    for (const n of result.added) output.appendLine('  + ' + n);
+    for (const n of result.removed) output.appendLine('  - ' + n);
+  }
+  return result;
+}
+
 // ── 命令实现（与注册分离）──────────────────────────────────────────
 // 这些函数原本直接内联在 activate() 的 registerCommand 回调里，activate 因此
 // 长到 500 多行，改任何一条命令都要在几百行里找位置。现在拆出来：
@@ -1910,10 +2146,10 @@ async function cmdRefreshModels(provider) {
   await refreshCreditsStatus();
 }
 
-/** `WorkBuddy: 每日签到` —— 带进度提示跑一轮。 */
+/** `WorkBuddy: 每日签到` —— 带进度提示跑一轮（WorkBuddy + Qoder 一起）。 */
 async function cmdCheckin() {
   await vscode.window.withProgress(
-    { location: vscode.ProgressLocation.Notification, title: 'WorkBuddy 签到中…' },
+    { location: vscode.ProgressLocation.Notification, title: '签到中…' },
     () => performCheckin({ silent: false })
   );
 }
@@ -1942,7 +2178,7 @@ async function cmdResetUpdateCheck(context) {
   if (p === '立即重载') vscode.commands.executeCommand('workbench.action.reloadWindow');
 }
 
-/** `WorkBuddy: 按账号生成模型分组` —— 写 chatLanguageModels.json。 */
+/** `WorkBuddy: 按账号生成模型分组` —— 写 chatLanguageModels.json（两个平台一起）。 */
 async function cmdSyncGroups(context, provider) {
   let accounts = [];
   try {
@@ -1951,14 +2187,19 @@ async function cmdSyncGroups(context, provider) {
     vscode.window.showErrorMessage('WorkBuddy：读取账号失败 — ' + (e?.message || e));
     return;
   }
-  if (!accounts.length) {
+  let qoderAccounts = [];
+  try {
+    const st = await proxyJson('/qoder/status', { timeout: 10_000 });
+    qoderAccounts = Array.isArray(st?.accounts) ? st.accounts : [];
+  } catch { /* Qoder 挂了不影响 WorkBuddy 分组 */ }
+  if (!accounts.length && !qoderAccounts.length) {
     vscode.window.showWarningMessage('WorkBuddy：还没有账号，先登录再分组。');
     return;
   }
 
-  let result;
+  let result = null;
   try {
-    result = syncAccountGroups(context, accounts);
+    if (accounts.length) result = syncAccountGroups(context, accounts);
   } catch (e) {
     const pick = await vscode.window.showErrorMessage(
       'WorkBuddy：写分组配置失败 — ' + (e?.message || e),
@@ -1967,21 +2208,41 @@ async function cmdSyncGroups(context, provider) {
     if (pick === '显示日志') output.show();
     return;
   }
+  let qresult = null;
+  try {
+    if (qoderAccounts.length) qresult = syncQoderAccountGroups(context, qoderAccounts);
+  } catch (e) {
+    log('[qoder] 写分组配置失败：' + (e?.message || e));
+  }
 
-  output.appendLine(
-    `分组已同步：+${result.added.length} -${result.removed.length}（共 ${accounts.length} 组）`
-  );
-  for (const n of result.added) output.appendLine('  + ' + n);
-  for (const n of result.removed) output.appendLine('  - ' + n);
+  if (result) {
+    output.appendLine(
+      `分组已同步：+${result.added.length} -${result.removed.length}（共 ${accounts.length} 组）`
+    );
+    for (const n of result.added) output.appendLine('  + ' + n);
+    for (const n of result.removed) output.appendLine('  - ' + n);
+  }
+  if (qresult) {
+    output.appendLine(
+      `Qoder 分组已同步：+${qresult.added.length} -${qresult.removed.length}（共 ${qoderAccounts.length} 组）`
+    );
+    for (const n of qresult.added) output.appendLine('  + ' + n);
+    for (const n of qresult.removed) output.appendLine('  - ' + n);
+  }
 
   // provider 缓存要清掉，否则新组的模型列表还是旧的
   cachedModels = null;
   provider._onDidChange.fire();
+  try { qoderProviderRef?._onDidChange.fire(); } catch { /* ignore */ }
 
+  const addedN = (result?.added.length || 0) + (qresult?.added.length || 0);
+  const removedN = (result?.removed.length || 0) + (qresult?.removed.length || 0);
   const msg =
-    `已为 ${accounts.length} 个账号准备好模型分组` +
-    (result.added.length ? `（新增 ${result.added.length} 组）` : '') +
-    (result.removed.length ? `（移除 ${result.removed.length} 组）` : '');
+    `已为 ${accounts.length} 个 WorkBuddy 账号` +
+    (qoderAccounts.length ? `、${qoderAccounts.length} 个 Qoder 账号` : '') +
+    '准备好模型分组' +
+    (addedN ? `（新增 ${addedN} 组）` : '') +
+    (removedN ? `（移除 ${removedN} 组）` : '');
 
   const pick = await vscode.window.showInformationMessage(
     msg,
@@ -1991,7 +2252,7 @@ async function cmdSyncGroups(context, provider) {
   if (pick === '重载窗口生效') {
     vscode.commands.executeCommand('workbench.action.reloadWindow');
   } else if (pick === '打开配置文件') {
-    vscode.window.showTextDocument(vscode.Uri.file(result.file));
+    vscode.window.showTextDocument(vscode.Uri.file((result || qresult).file));
   }
 }
 
@@ -2240,19 +2501,38 @@ function formatWalletDetail(account, detail, checkin) {
   return lines.join('\n');
 }
 
-/** 总览列表。 */
-async function walletOverview(accounts, checkinMap) {
+/**
+ * Qoder 账号的「额度到期」提示（对齐 WorkBuddy 的 packageExpiryHint）。
+ * Qoder 的 `/qoder/credits` 只有顶层 expiresAt（额度到期/重置时间）。
+ */
+function qoderExpiryHint(credits) {
+  if (!credits || !credits.expiresAt) return '';
+  const ms = Number(credits.expiresAt);
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const days = calendarDaysUntil(new Date(ms).toISOString());
+  if (!Number.isFinite(days)) return '';
+  if (ms <= Date.now()) return '';
+  const date = fmtDay(new Date(ms));
+  if (days <= 0) return '⚠️ 额度今天到期';
+  if (days <= 7) return `⚠️ ${days} 天后额度到期`;
+  if (days <= 30) return `${days} 天后额度到期 ${date}`;
+  return `额度到期 ${date}`;
+}
+
+/** 总览列表。qoder = loadQoderWallet() 的返回（可为 null）。 */
+async function walletOverview(accounts, checkinMap, qoder = null) {
   const items = [];
+  // 两个平台各一节，标题对称：`WorkBuddy（N 个账号）` / `Qoder（N 个账号）`
+  if (accounts.length) items.push({ label: `WorkBuddy（${accounts.length} 个账号）`, kind: SEP });
   for (const a of accounts) {
     const credit = formatCredits(a.credits);
     const marks = [];
     // 只标「状态栏跟踪」——「代理当前账号」(a.isCurrent) 对用户没有行动价值：
     // 从下拉框选的模型永远带 @accountId| 前缀，一定锁定到具体账号，
     // 只有裸模型名（老客户端 / 手动 curl）才会落到默认账号上。
-    if (a.id === trackedAccountId) marks.push('状态栏跟踪');
+    if (trackedPlatform === 'workbuddy' && a.id === trackedAccountId) marks.push('状态栏跟踪');
     const ck = checkinMap.get(a.id);
-    // ⚠️ 别写「连签 N 天」—— 上游国内站的 streak_days 恒等于 cumulative_days
-    //    （不重置），写「连签」会被用户质疑。用 checkinDaysLabel 按两个数判断。
+    // 只显示连签数（用户 2026-12-30：累计没意义，删掉）。文案由 checkinDaysLabel 统一给。
     if (ck?.checkedIn) {
       const days = checkinDaysLabel(ck);
       if (days) marks.push(days);
@@ -2275,12 +2555,49 @@ async function walletOverview(accounts, checkinMap) {
     });
   }
 
+  // ── Qoder 账号（第二平台）──────────────────────────────────────
+  // 单独一节：WorkBuddy 的账号池和 Qoder 的账号是两个独立的 vault，混在一行会
+  // 看不出谁是谁。Qoder 的额度要逐个账号现查（/qoder/credits?id=）。
+  const qrows = Array.isArray(qoder?.rows) ? qoder.rows : [];
+  if (qrows.length) {
+    items.push({ label: `Qoder（${qrows.length} 个账号）`, kind: SEP });
+    for (const row of qrows) {
+      const a = row.account;
+      const c = row.credits;
+      // 与 WorkBuddy 行同款：description = 「积分 ...  ·  状态」；detail = 「区域 · 域名 · ...」
+      const qmarks = [];
+      if (trackedPlatform === 'qoder' && a.id === trackedAccountId) qmarks.push('状态栏跟踪');
+      if (row.checkin?.checkedIn) {
+        const days = checkinDaysLabel(row.checkin);
+        qmarks.push(days || '今日已签');
+      } else if (row.checkin?.claimable) qmarks.push('今日可签');
+      items.push({
+        id: `qacc|${a.id}`,
+        qacc: row,
+        label: (a.isActive ? '$(check) ' : '$(account) ') + (a.name || a.id),
+        description:
+          (c && typeof c.remain === 'number'
+            ? `积分 ${qoderCreditsText(c.remain)}`
+            : '积分 —') +
+          (qmarks.length ? '  ·  ' + qmarks.join(' · ') : ''),
+        detail: [
+          a.region === 'intl' ? REGION_LABEL.global : REGION_LABEL.cn,
+          a.region === 'intl' ? 'qoder.com' : 'qoder.com.cn',
+          a.email || '',
+          a.authType === 'pat' ? 'PAT' : '浏览器授权',
+          qoderExpiryHint(c),
+        ].filter(Boolean).join(' · '),
+      });
+    }
+  }
+
   items.push({ label: '操作', kind: SEP });
   items.push({ label: '$(refresh) 刷新全部余额', got: 'refresh' });
   items.push({ label: '$(check-all) 一键签到（全部账号）', got: 'checkin' });
   items.push({ label: '$(graph) 模型积分倍率一览', got: 'rates' });
   items.push({ label: '$(sync) 同步模型分组', got: 'groups' });
   items.push({ label: '$(add) 登录新账号', got: 'login' });
+  items.push({ label: '$(gear) Qoder 账号管理', got: 'qoderAccounts' });
   items.push({
     label: '$(cloud-download) 检查更新' + (pendingUpdateVersion ? `（有新版本 ${pendingUpdateVersion}）` : ''),
     got: 'update',
@@ -2288,9 +2605,14 @@ async function walletOverview(accounts, checkinMap) {
   items.push({ label: '$(output) 显示日志', got: 'logs' });
 
   const total = poolSnapshot.total;
+  const qn = qrows.length;
+  const wbPart = `${accounts.length} 个账号` +
+    (total === null ? '' : ` · 合计 ${formatCredits(total)}${poolSnapshot.partial ? '+' : ''} 积分`);
+  const qHasRemain = qrows.some((r) => r.credits && typeof r.credits.remain === 'number');
+  const qRemain = qrows.reduce((s, r) => s + (typeof r.credits?.remain === 'number' ? r.credits.remain : 0), 0);
+  const qPart = `Qoder ${qn} 个账号` + (qHasRemain ? ` · 合计 ${qoderCreditsText(qRemain)} 积分` : '');
   return vscode.window.showQuickPick(items, {
-    title: `WorkBuddy 钱包 · ${accounts.length} 个账号` +
-      (total === null ? '' : ` · 合计 ${formatCredits(total)}${poolSnapshot.partial ? '+' : ''} 积分`),
+    title: qn ? `钱包 · WorkBuddy ${wbPart} · ${qPart}` : `WorkBuddy 钱包 · ${wbPart}`,
     placeHolder: '选一个账号看明细，或选下面的操作',
     matchOnDescription: true,
     // 不设 ignoreFocusOut：默认行为就是「点到列表外任何地方就关闭」。
@@ -2319,6 +2641,14 @@ async function showModelRates() {
     return;
   }
 
+  // Qoder 的倍率（price_factor）也一起列出来 —— 两个平台一视同仁
+  let qmodels = [];
+  try {
+    const jq = await proxyJson('/qoder/v1/models', { timeout: 30_000 });
+    qmodels = Array.isArray(jq?.data) ? jq.data : [];
+  } catch { /* Qoder 没登录 / 挂了：不影响 WorkBuddy 的倍率表 */ }
+  const qRate = qmodels.filter((m) => typeof m.price_factor === 'number');
+
   // 同一模型可能在多个账号下重复出现；倍率是模型属性，去重
   const byId = new Map();
   for (const m of Array.isArray(models) ? models : []) {
@@ -2334,7 +2664,7 @@ async function showModelRates() {
   const noRate = list.filter((m) => typeof m.credit_multiplier !== 'number');
   withRate.sort((a, b) => a.credit_multiplier - b.credit_multiplier);
 
-  if (!withRate.length) {
+  if (!withRate.length && !qRate.length) {
     vscode.window.showInformationMessage(
       'WorkBuddy：没有读到模型倍率。代理可能需要重启（旧版代理没有这个字段）。'
     );
@@ -2384,12 +2714,32 @@ async function showModelRates() {
     }
   }
 
-  const span = cheapest === priciest
-    ? fmt(cheapest)
-    : `最低 ${fmt(cheapest)} · 最高 ${fmt(priciest)}（相差 ${(priciest / (cheapest || 0.01)).toFixed(1)} 倍）`;
+  if (qRate.length) {
+    items.push({ label: `Qoder 模型（${qRate.length} 个）`, kind: SEP });
+    const qSorted = [...qRate].sort((a, b) => a.price_factor - b.price_factor);
+    for (const m of qSorted) {
+      const bits = [];
+      if (typeof m.context_length === 'number' && m.context_length > 0) {
+        bits.push(m.context_length >= 1000000
+          ? `${m.context_length / 1000000}M 上下文`
+          : `${Math.round(m.context_length / 1000)}k 上下文`);
+      }
+      if (m.supports_reasoning) bits.push('支持思考');
+      items.push({
+        label: `$(symbol-numeric) ${fmt(m.price_factor)}  ${m.name || m.id}`,
+        detail: bits.length ? bits.join(' · ') : undefined,
+      });
+    }
+  }
+
+  const span = withRate.length
+    ? (cheapest === priciest
+      ? fmt(cheapest)
+      : `最低 ${fmt(cheapest)} · 最高 ${fmt(priciest)}（相差 ${(priciest / (cheapest || 0.01)).toFixed(1)} 倍）`)
+    : `Qoder ${qRate.length} 个模型`;
 
   await vscode.window.showQuickPick(items, {
-    title: `WorkBuddy 模型积分倍率 · ${withRate.length} 个模型`,
+    title: `模型积分倍率 · WorkBuddy ${withRate.length} 个` + (qRate.length ? ` + Qoder ${qRate.length} 个` : '') + ' 模型',
     placeHolder: span,
     matchOnDescription: true,
   });
@@ -2434,7 +2784,8 @@ async function walletAccountDetail(account, { force = true, checkin = null } = {
     description: checkin === null || checkin === undefined
       ? '状态未知'
       : checkin.checkedIn
-        ? `今日已签 · ${checkinDaysLabel(checkin) || `已签 ${checkin.streakDays || 1} 天`}` +
+        // 只显示真连签（checkinDaysLabel 返回空就不写天数，绝不拿累计冒充连签）
+        ? ('今日已签' + (checkinDaysLabel(checkin) ? ` · ${checkinDaysLabel(checkin)}` : '')) +
           (checkin.todayCredit ? ` · +${checkin.todayCredit}` : '')
         : '今日未签',
     got: 'info',
@@ -2474,6 +2825,88 @@ async function walletAccountDetail(account, { force = true, checkin = null } = {
 }
 
 /**
+ * Qoder 单账号的明细页（钱包里点 Qoder 账号 → 这里）。
+ * 与 walletAccountDetail 同款：返回 { action, credits }；
+ *   'back' → 回账号池总览；'close' → 点空白 / Esc → 整个关掉钱包。
+ */
+async function qoderWalletAccountDetail(account, initialCredits = null, initialCheckin = null) {
+  let credits = initialCredits;
+  let checkin = initialCheckin;
+  let err = null;
+  if (!credits) {
+    try {
+      credits = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Window, title: `Qoder 读取「${account.name || account.id}」…` },
+        () => proxyJson('/qoder/credits?id=' + encodeURIComponent(account.id), { timeout: 20_000 })
+      );
+    } catch (e) { err = e; }
+  }
+
+  const items = [{ label: '$(arrow-left) 返回账号池', got: 'back' }];
+  items.push({ label: '概况', kind: SEP });
+  if (credits) {
+    const fmt = qoderCreditsText;
+    // 只显示剩余积分（对齐 WorkBuddy 明细：不展示总量/已用）
+    items.push({
+      label: '$(credit-card) 剩余合计',
+      description: `${fmt(credits.remain)} Credits`,
+      detail: [
+        credits.expiresAt ? `额度到期 ${fmtTime(credits.expiresAt)}` : '',
+        account.region === 'intl' ? REGION_LABEL.global : REGION_LABEL.cn,
+        account.region === 'intl' ? 'qoder.com' : 'qoder.com.cn',
+        account.email || '',
+      ].filter(Boolean).join(' · ') || undefined,
+      got: 'info',
+    });
+    if (typeof credits.userRemain === 'number' && (credits.addOnTotal > 0 || credits.orgTotal > 0)) {
+      items.push({
+        label: '$(credit-card) 套餐额度',
+        description: `剩余 ${fmt(credits.userRemain)}`,
+        got: 'info',
+      });
+    }
+    if (credits.addOnTotal > 0) {
+      items.push({
+        label: '$(gift) 赠送额度',
+        description: `剩余 ${fmt(credits.addOnRemain)}`,
+        got: 'info',
+      });
+    }
+    if (credits.orgTotal > 0) {
+      items.push({
+        label: '$(organization) 团队共享',
+        description: `剩余 ${fmt(credits.orgRemain ?? credits.orgTotal)}`,
+        got: 'info',
+      });
+    }
+  } else {
+    items.push({ label: '$(warning) 读取失败：' + String(err?.message || err || '未知错误'), got: 'info' });
+  }
+  items.push({
+    label: '$(sign-in) 签到',
+    description: checkin === null || checkin === undefined
+      ? '状态未知'
+      : checkin.checkedIn
+        ? ('今日已签' + (checkinDaysLabel(checkin) ? ` · ${checkinDaysLabel(checkin)}` : ''))
+        : checkin.claimable ? '今日可签' : '今日未签',
+    got: 'info',
+  });
+  items.push({ label: '操作', kind: SEP });
+  items.push({ label: '$(refresh) 刷新这个账号', got: 'refresh' });
+  if (!account.isActive) items.push({ label: '$(arrow-swap) 设为 Qoder 当前账号', got: 'select' });
+  items.push({ label: '$(check-all) 只签到这个账号', got: 'checkin-one' });
+  items.push({ label: '$(copy) 复制明细', got: 'copy' });
+  items.push({ label: '$(trash) 删除这个账号', got: 'remove' });
+
+  const pick = await vscode.window.showQuickPick(items, {
+    title: `Qoder · ${account.name || account.id}`,
+    placeHolder: credits && typeof credits.remain === 'number' ? `剩余 ${qoderCreditsText(credits.remain)} Credits` : 'Qoder 额度',
+  });
+  if (!pick) return { action: 'close', credits, checkin };
+  return { action: pick.got || 'stay', credits, checkin };
+}
+
+/**
  * 钱包主流程。
  * @returns {Promise<void>} 用户按 Esc 或选了会离开的动作就返回
  */
@@ -2483,10 +2916,13 @@ async function showWallet(context) {
   let needCheckin = true;
 
   for (;;) {
-    const snap = await vscode.window.withProgress(
-      { location: vscode.ProgressLocation.Window, title: 'WorkBuddy 读取账号池…' },
-      () => refreshPoolSnapshot({ force: true })
-    );
+    const [snap, qoder] = await Promise.all([
+      vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Window, title: 'WorkBuddy 读取账号池…' },
+        () => refreshPoolSnapshot({ force: true })
+      ),
+      loadQoderWallet(),
+    ]);
     accounts = snap.accounts;
 
     if (needCheckin && accounts.length) {
@@ -2497,9 +2933,9 @@ async function showWallet(context) {
       needCheckin = false;
     }
 
-    if (!accounts.length) {
+    if (!accounts.length && !(qoder?.accounts?.length)) {
       const pick = await vscode.window.showWarningMessage(
-        'WorkBuddy：没读到账号' + (snap.error ? '（' + snap.error + '）' : ''),
+        '没读到账号' + (snap.error ? '（' + snap.error + '）' : ''),
         '登录账号',
         '显示日志'
       );
@@ -2508,7 +2944,7 @@ async function showWallet(context) {
       return;
     }
 
-    const pick = await walletOverview(accounts, checkinMap);
+    const pick = await walletOverview(accounts, checkinMap, qoder);
     if (!pick) return;
 
     // ── 选了某个账号 → 进入明细，直到用户返回 ──────────────────
@@ -2533,7 +2969,7 @@ async function showWallet(context) {
         if (action === 'refresh') { force = true; continue; }
         if (action === 'copy') {
           await vscode.env.clipboard.writeText(formatWalletDetail(account, detail, checkin));
-          vscode.window.setStatusBarMessage('WorkBuddy：明细已复制到剪贴板', 2500);
+          vscode.window.setStatusBarMessage('明细已复制到剪贴板', 2500);
           continue;
         }
         if (action === 'select') {
@@ -2575,6 +3011,70 @@ async function showWallet(context) {
       continue;
     }
 
+    // ── 选了某个 Qoder 账号 → Qoder 明细页 ──────────────────────
+    if (pick.qacc) {
+      const qacc = pick.qacc.account;
+      let credits = pick.qacc.credits;
+      let checkin = pick.qacc.checkin || null;
+      for (;;) {
+        const r = await qoderWalletAccountDetail(qacc, credits, checkin);
+        credits = r.credits ?? credits;
+        checkin = r.checkin ?? checkin;
+        if (r.action === 'back') break;
+        if (r.action === 'close') return;
+        if (r.action === 'refresh') {
+          credits = null;
+          checkin = await fetchQoderCheckinMap().then((m) => m.get(qacc.id) || null).catch(() => null);
+          continue;
+        }
+        if (r.action === 'checkin-one') {
+          try {
+            const out = await vscode.window.withProgress(
+              { location: vscode.ProgressLocation.Notification, title: `Qoder 签到「${qacc.name || qacc.id}」…` },
+              () => postQoderCheckin([qacc.id])
+            );
+            const one = out?.results?.[0];
+            vscode.window.showInformationMessage(`Qoder：${one?.message || '已签到'}`);
+            checkin = await fetchQoderCheckinMap().then((m) => m.get(qacc.id) || null).catch(() => null);
+          } catch (e) {
+            vscode.window.showErrorMessage('Qoder：签到失败 — ' + (e?.message || e));
+          }
+          continue;
+        }
+        if (r.action === 'copy') {
+          if (credits) await vscode.env.clipboard.writeText(qoderCreditsLines(credits).join('\n'));
+          vscode.window.setStatusBarMessage('明细已复制到剪贴板', 2500);
+          continue;
+        }
+        if (r.action === 'select') {
+          try {
+            await proxyJson('/qoder/accounts/select', { body: { id: qacc.id } });
+            qacc.isActive = true;
+            vscode.window.setStatusBarMessage(`Qoder：已切换到「${qacc.name || qacc.id}」`, 3000);
+            try { qoderProviderRef?._onDidChange.fire(); } catch { /* ignore */ }
+          } catch (e) {
+            vscode.window.showErrorMessage('Qoder：切换失败 — ' + (e?.message || e));
+          }
+          continue;
+        }
+        if (r.action === 'remove') {
+          const confirm = await vscode.window.showWarningMessage(
+            `删除 Qoder 账号「${qacc.name || qacc.id}」？`, { modal: true }, '删除');
+          if (confirm === '删除') {
+            try {
+              await proxyJson('/qoder/accounts/remove', { body: { id: qacc.id } });
+              vscode.window.showInformationMessage('Qoder：账号已删除');
+            } catch (e) {
+              vscode.window.showErrorMessage('Qoder：删除失败 — ' + (e?.message || e));
+            }
+            break;
+          }
+          continue;
+        }
+      }
+      continue;
+    }
+
     // ── 选了底部操作 ────────────────────────────────────────────
     switch (pick.got) {
       case 'refresh':
@@ -2590,10 +3090,26 @@ async function showWallet(context) {
       case 'groups':
         await vscode.commands.executeCommand('connect-workbuddy.syncGroups');
         return;
-      case 'login':
-        await vscode.commands.executeCommand('connect-workbuddy.login');
-        needCheckin = true;
+      case 'login': {
+        // 两个平台的账号是各管各的 vault → 先问登哪个（以前这里只给 WorkBuddy 登录）
+        const kind = await vscode.window.showQuickPick(
+          [
+            { label: '$(globe) WorkBuddy 账号', description: '国内站 / 国际站（CodeBuddy）', got: 'wb' },
+            { label: '$(globe) Qoder 账号', description: '浏览器授权 或 粘贴 Personal Access Token', got: 'qoder' },
+          ],
+          { placeHolder: '登录哪种账号？' }
+        );
+        if (kind?.got === 'qoder') {
+          await vscode.commands.executeCommand('connect-workbuddy.qoderLogin');
+        } else if (kind?.got === 'wb') {
+          await vscode.commands.executeCommand('connect-workbuddy.login');
+          needCheckin = true;
+        }
         break;
+      }
+      case 'qoderAccounts':
+        await vscode.commands.executeCommand('connect-workbuddy.qoderAccounts');
+        continue;
       case 'update':
         await vscode.commands.executeCommand('connect-workbuddy.checkUpdates');
         return;
@@ -2750,6 +3266,7 @@ async function fetchModels(force = false) {
  */
 const EFFORT_LABELS = {
   none: { label: '停用', desc: '不产生思考内容，最省积分' },
+  minimal: { label: '极简', desc: '极少思考，最快' },
   low: { label: '轻量', desc: '少量思考，速度快、消耗低' },
   medium: { label: '中等', desc: '平衡速度与深度' },
   high: { label: '标准', desc: '推荐日常使用' },
@@ -3754,6 +4271,566 @@ class WorkBuddyProvider {
   }
 }
 
+// ── Qoder（第二平台，vendor=qoder）────────────────────────────────
+//
+// 为什么单独一个 vendor，而不是把 Qoder 塞进 workbuddy 的模型 id：
+//   · workbuddy 的模型 id 形如 `@cn:<accountId>|<model>`，往里加平台层会让
+//     **老用户已经选中的模型立刻失效**；
+//   · VS Code 的 `languageModelChatProviders` 本来就是数组 —— 多个 provider
+//     是原生支持的一等公民，模型选择器里会单独分区显示（WorkBuddy / Qoder）。
+//
+// Qoder 的协议 / COSY 签名 / 请求体编码都在 proxy/qoder（快照在 lib/qoder/），
+// 这一层只做 VS Code 集成：模型清单 + 流式对话 + 思考上报。
+
+const QODER_VENDOR = 'qoder';
+
+// ── Qoder ──────────────────────────────────────────────────────────
+
+// Qoder 目录**不下发** max_output_tokens（实测全部为 0），这里给一个默认值：
+// 与代理发送时的默认上限一致（32000），tooltip 里照实显示「32000 输出」。
+const QODER_DEFAULT_MAX_OUTPUT = 32000;
+
+// 思考档位从低到高的规范顺序（目录的 efforts 是对象，键序不保证从小到大）。
+const QODER_EFFORT_ORDER = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
+ * 用 Qoder 目录的 `thinking_config` 生成「思考模式」面板 schema。
+ *
+ * 与 WorkBuddy 的 buildThinkingSchema 的区别：默认档取**目录的默认档**
+ * （Qwen 系列是 medium，GLM 是 high…）。WorkBuddy 那里统一偏 high 是因为
+ * 上游默认就是 high；Qoder 有明确的默认档，改它等于偷偷多花思考 token。
+ */
+function buildQoderThinkingSchema(m) {
+  const efforts = Array.isArray(m.reasoning_effort_supported)
+    ? m.reasoning_effort_supported.filter((e) => typeof e === 'string' && e)
+    : [];
+  if (!efforts.length) return undefined;
+  const rank = (e) => {
+    const i = QODER_EFFORT_ORDER.indexOf(e);
+    return i === -1 ? QODER_EFFORT_ORDER.length : i;
+  };
+  const sorted = [...efforts].sort((a, b) => rank(a) - rank(b));
+  const canDisable = m.can_disable_thinking === true;
+  const all = [...(canDisable ? ['none'] : []), ...sorted];
+  const dflt = all.includes(m.reasoning_effort_default) ? m.reasoning_effort_default : sorted[0];
+  return {
+    properties: {
+      reasoningEffort: {
+        type: 'string',
+        title: '思考模式',
+        enum: all,
+        enumItemLabels: all.map((e) => EFFORT_LABELS[e]?.label || e),
+        enumDescriptions: all.map((e) => EFFORT_LABELS[e]?.desc || ''),
+        default: dflt,
+        group: 'navigation',
+      },
+    },
+  };
+}
+
+class QoderProvider {
+  constructor(context) {
+    this._onDidChange = new vscode.EventEmitter();
+    this.onDidChangeLanguageModelChatInformation = this._onDidChange.event;
+    this._context = context;
+  }
+
+  async provideLanguageModelChatInformation(options, token) {
+    // 按账号分组（与 WorkBuddy 同一套 chatLanguageModels.json 机制）：
+    // 组条目带 qoderAccount → 这个组只出该账号的模型，聊天时带 __account_id。
+    //
+    // ⚠️ VS Code 的 RPC 会把 options.group 丢掉（只传 silent + configuration），
+    //    所以这里**只能**靠 configuration.qoderAccount 判断是不是分组调用。
+    //    （package.json 的 languageModelChatProviders 里必须有 configuration schema，
+    //      否则 VS Code 根本不会为我们调用分组 → 模型列表里就只有一个以 vendor
+    //      displayName「Qoder」为标题的组、没有账号名 —— 2026-12-30 用户反馈的根因）
+    const wantQoderAccount = String(options?.configuration?.qoderAccount ?? '').trim();
+    const hasGroups = hasQoderAccountGroups(this._context);
+    log(`[qoder] provider 调用 account=${wantQoderAccount || '(无)'} hasGroups=${hasGroups}`);
+
+    // ── 无组调用：configuration 里没有 qoderAccount ─────────────────
+    // 正常情况：配置里已有分组 → 返回空，让 VS Code 去走分组调用
+    // （返回全部模型会多出一个以 vendor displayName「Qoder」为标题的混合组）。
+    if (!wantQoderAccount) {
+      if (hasGroups) {
+        log('[qoder] 无组调用 → 返回空（已有分组）');
+        return [];
+      }
+      // 冷启动竞态：分组还没写进配置文件 → 等一会儿再看（同 WorkBuddy）
+      const cnt = await qoderAccountCount();
+      if (cnt > 0) {
+        await waitGroupsReady(8000);
+        if (hasQoderAccountGroups(this._context)) {
+          log('[qoder] 分组已就绪 → 返回空');
+          return [];
+        }
+        log('[qoder] 等分组超时，仍无分组 → 返回空，避免混合组');
+      }
+      return [];
+    }
+
+    let list;
+    try {
+      // 按账号分组的组调用：带 ?id= 让代理用该账号的目录（多账号时各组的模型才对应）
+      const q = wantQoderAccount ? ('?id=' + encodeURIComponent(wantQoderAccount)) : '';
+      list = await proxyJson('/qoder/v1/models' + q, { timeout: 30_000 });
+    } catch (e) {
+      log('[qoder] 拉模型失败：' + (e?.message || e));
+      return [];
+    }
+    let models = Array.isArray(list?.data) ? list.data : [];
+    // 组调用带 id 没拿到模型（账号被删 / 目录失败）→ 退回不带 id，别让整组空白
+    if (!models.length && wantQoderAccount) {
+      try {
+        const fallback = await proxyJson('/qoder/v1/models', { timeout: 30_000 });
+        models = Array.isArray(fallback?.data) ? fallback.data : [];
+      } catch { /* ignore */ }
+    }
+    if (!models.length) return [];
+
+    return models.map((m) => {
+      const ctx = Number(m.context_length) || 131072;
+      const maxOut = Number(m.max_output_tokens) || QODER_DEFAULT_MAX_OUTPUT;
+      const officialDesc = typeof m.description === 'string' ? m.description.trim() : '';
+      const thinkSchema = buildQoderThinkingSchema(m);
+
+      // 倍率放名字里（与 WorkBuddy 相同的原因：tooltip 里 detail 只取上下文那段，
+      // 倍率只有放进 name 才在悬停/详情里都看得到）。免费写 ×0。
+      const pf = typeof m.price_factor === 'number' && Number.isFinite(m.price_factor)
+        ? m.price_factor
+        : null;
+      const name = `${m.name || m.id}${pf === null ? '' : `（×${pf}）`}`;
+
+      const tipLines = [name];
+      if (officialDesc) tipLines.push(officialDesc);
+      tipLines.push(`${ctx} 上下文 / ${maxOut} 输出`);
+
+      const tiers = Array.isArray(m.context_tiers) ? m.context_tiers : [];
+      if (tiers.length > 1) {
+        const labels = tiers.map((t) => t.name).join(' / ');
+        tipLines.push(`上下文档位：${labels} —— 默认直接用最大档（${tiers[tiers.length - 1].name}）`);
+      }
+
+      if (m.supports_reasoning === true) {
+        const efforts = Array.isArray(m.reasoning_effort_supported) ? m.reasoning_effort_supported : [];
+        if (efforts.length) {
+          const def = m.reasoning_effort_default ? `，默认 ${m.reasoning_effort_default}` : '';
+          tipLines.push(`思考档位：${efforts.join(' / ')}${m.can_disable_thinking === true ? ' / 可停用' : ''}${def}`);
+        } else {
+          tipLines.push('支持思考');
+        }
+      }
+
+      tipLines.push(pf === null ? 'Qoder 额度计费' : pf === 0 ? 'Qoder 计费：免费（×0）' : `Qoder 额度计费（×${pf}）`);
+      if (m.supports_images === true) tipLines.push('支持图片输入');
+
+      const promo = m.promotion;
+      if (promo && typeof promo === 'object' && promo.discountFactor > 0) {
+        const badge = promo.badge || `错峰 ${Number((promo.discountFactor * 10).toFixed(1))} 折`;
+        const when = promo.windowStart && promo.windowEnd
+          ? `（${promo.windowStart}–${promo.windowEnd}）`
+          : '';
+        tipLines.push(`${badge}${when}${promo.active === true ? ' —— 当前生效中' : ' —— 当前未生效'}`);
+      }
+
+      return {
+        id: m.id,
+        name,
+        family: 'qoder',
+        version: '1.0.0',
+        detail: `${ctx >= 1000000 ? `${ctx / 1000000}M` : `${Math.round(ctx / 1000)}k`} 上下文 · Qoder`,
+        tooltip: tipLines.join('  \n'),
+        maxInputTokens: ctx,
+        maxOutputTokens: maxOut,
+        isUserSelectable: true,
+        capabilities: {
+          toolCalling: true,
+          imageInput: m.supports_images === true,
+        },
+        ...(thinkSchema ? { configurationSchema: thinkSchema } : {}),
+        ...(wantQoderAccount ? { qoderAccount: wantQoderAccount } : {}),
+      };
+    });
+  }
+
+  async provideLanguageModelChatResponse(model, messages, options, progress, token) {
+    const url = baseUrl() + '/qoder/v1/chat/completions';
+    const tools = toOpenAITools(options?.tools);
+
+    const body = {
+      model: model.id,
+      messages: toOpenAIMessages(messages),
+      stream: true,
+    };
+    if (tools) body.tools = tools;
+    if (model.maxOutputTokens) body.max_tokens = Math.min(model.maxOutputTokens, 32000);
+    // 按账号分组的模型带 qoderAccount → 聊天路由用这个账号（candidateAccounts）
+    if (model.qoderAccount) {
+      body.__account_id = model.qoderAccount;
+      // 状态栏跟着这个 Qoder 账号（同 WorkBuddy 的 trackAccount）
+      trackQoderAccount(model.qoderAccount, { force: false }).catch(() => {});
+    }
+
+    // 思考档位（模型详情页的「思考模式」）。Qoder 的 'none' 是显式关闭思考，
+    // 直接透传；代理按目录归一化后写进 parameters.reasoning_effort。
+    const effort = readConfiguredEffort(options);
+    if (effort) {
+      body.reasoning_effort = effort;
+      log('[qoder] 思考档位：' + effort);
+    }
+
+    log('[qoder] POST', url, 'model=' + model.id, 'tools=' + (tools?.length ?? 0));
+
+    const ac = new AbortController();
+    const sub = token.onCancellationRequested(() => ac.abort());
+
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: 'Bearer ' + getApiKey(),
+        },
+        body: JSON.stringify(body),
+        signal: ac.signal,
+      });
+
+      if (!res.ok) {
+        const txt = await res.text().catch(() => '');
+        const msg = parseUpstreamError(txt);
+        const hint = res.status === 401 || res.status === 403
+          ? '\n登录可能已失效：命令面板 → 「Qoder: 登录账号」重新登录。'
+          : '';
+        throw new Error(`Qoder 返回 HTTP ${res.status}: ${String(msg).slice(0, 500)}${hint}`);
+      }
+
+      const pendingToolCalls = new Map();
+      let reasoningChars = 0;
+      let contentChars = 0;
+      let usageReported = null;
+      const { feedThinking, endThinkingRun } = createThinkingReporter(progress);
+
+      for await (const chunk of readSSE(res.body)) {
+        if (token.isCancellationRequested) break;
+
+        if (chunk.usage) {
+          usageReported = chunk.usage;
+          endThinkingRun();
+        }
+
+        const choice = chunk.choices?.[0];
+        if (choice) {
+          const delta = choice.delta || {};
+
+          if (delta.reasoning_content) {
+            reasoningChars += delta.reasoning_content.length;
+            feedThinking(delta.reasoning_content);
+          }
+
+          if (delta.content) {
+            endThinkingRun();
+            contentChars += delta.content.length;
+            progress.report(new vscode.LanguageModelTextPart(delta.content));
+          }
+
+          if (Array.isArray(delta.tool_calls) && delta.tool_calls.length) {
+            endThinkingRun();
+            for (const tc of delta.tool_calls) {
+              const idx = tc.index ?? 0;
+              let cur = pendingToolCalls.get(idx);
+              if (!cur) {
+                cur = { id: tc.id || '', name: '', args: '' };
+                pendingToolCalls.set(idx, cur);
+              }
+              if (tc.id) cur.id = tc.id;
+              if (tc.function?.name) cur.name += tc.function.name;
+              if (tc.function?.arguments) cur.args += tc.function.arguments;
+            }
+          }
+
+          if (choice.finish_reason) {
+            endThinkingRun();
+            for (const [idx, tc] of pendingToolCalls) {
+              let input = {};
+              try { input = tc.args ? JSON.parse(tc.args) : {}; } catch { input = { _raw: tc.args }; }
+              progress.report(new vscode.LanguageModelToolCallPart(
+                tc.id || `call_${idx}_${Date.now()}`,
+                tc.name,
+                input,
+              ));
+            }
+            pendingToolCalls.clear();
+          }
+        }
+      }
+
+      endThinkingRun();
+      reportUsage(progress, usageReported);
+
+      if (token.isCancellationRequested) log('[qoder] 已取消');
+      else log(`[qoder] 完成：正文 ${contentChars} 字符，思考 ${reasoningChars} 字符`);
+    } finally {
+      sub.dispose();
+    }
+  }
+
+  async provideTokenCount(model, text, token) {
+    if (typeof text === 'string') return estimateTokens(text);
+    let total = 0;
+    try {
+      total = estimateContentTokens(text?.content);
+    } catch { /* ignore */ }
+    return Math.max(1, total);
+  }
+}
+
+// ── Qoder 登录 / 账号 / 额度 命令 ──────────────────────────────────
+
+function qoderNormRegion(r) {
+  return r === 'intl' ? 'intl' : 'cn';
+}
+
+/** Qoder: 登录账号（浏览器设备授权 或 PAT） */
+async function cmdQoderLogin(provider) {
+  const pick = await vscode.window.showQuickPick(
+    [
+      { label: '国内版（qoder.com.cn）', description: '浏览器授权登录', mode: 'device', region: 'cn' },
+      { label: '国际版（qoder.com）', description: '浏览器授权登录', mode: 'device', region: 'intl' },
+      { label: '国内版 · 用 Personal Access Token 导入', description: 'qoder.com.cn → 设置 → Personal Access Token', mode: 'pat', region: 'cn' },
+      { label: '国际版 · 用 Personal Access Token 导入', description: 'qoder.com → 设置 → Personal Access Token', mode: 'pat', region: 'intl' },
+    ],
+    { placeHolder: '选择 Qoder 登录方式' },
+  );
+  if (!pick) return;
+
+  if (pick.mode === 'pat') {
+    const pat = await vscode.window.showInputBox({
+      prompt: '粘贴 Qoder Personal Access Token（pt- 开头）',
+      password: true,
+      ignoreFocusOut: true,
+      validateInput: (v) => (String(v || '').trim().startsWith('pt-') ? '' : 'PAT 应该以 pt- 开头'),
+    });
+    if (!pat) return;
+    try {
+      const r = await proxyJson('/qoder/accounts/pat', {
+        body: { token: pat.trim(), region: pick.region },
+        timeout: 30_000,
+      });
+      output.appendLine(`[qoder] PAT 导入成功 → ${r?.account?.name || '?'}`);
+      vscode.window.showInformationMessage(`Qoder：已导入账号「${r?.account?.name || '?'}」`);
+      provider?._onDidChange.fire();
+      if (extensionContext) await autoSyncQoderGroups(extensionContext, { silent: true });
+    } catch (e) {
+      vscode.window.showErrorMessage('Qoder：PAT 导入失败 — ' + (e?.message || e));
+    }
+    return;
+  }
+
+  // ① 发起设备授权
+  let started;
+  try {
+    started = await proxyJson('/qoder/accounts/device/start', { body: { region: pick.region } });
+  } catch (e) {
+    vscode.window.showErrorMessage('Qoder：发起登录失败 — ' + (e?.message || e));
+    return;
+  }
+  output.appendLine(`[qoder] 设备授权：${started.verificationUriComplete}`);
+
+  // ② 打开浏览器
+  const opened = await vscode.env.openExternal(vscode.Uri.parse(started.verificationUriComplete));
+  if (!opened) {
+    const copy = await vscode.window.showWarningMessage(
+      '无法自动打开浏览器，请手动复制这个链接登录：',
+      { modal: true, detail: started.verificationUriComplete },
+      '复制链接',
+    );
+    if (copy === '复制链接') await vscode.env.clipboard.writeText(started.verificationUriComplete);
+  }
+
+  // ③ 轮询
+  const result = await vscode.window.withProgress(
+    {
+      location: vscode.ProgressLocation.Notification,
+      title: 'Qoder 登录中',
+      cancellable: true,
+    },
+    async (progress, cancelToken) => {
+      const deadline = Date.now() + (started.expiresIn || 900) * 1000;
+      let tick = 0;
+      while (Date.now() < deadline) {
+        if (cancelToken.isCancellationRequested) return { cancelled: true };
+        await new Promise((r) => setTimeout(r, 2000));
+        tick++;
+        if (tick % 5 === 0) {
+          progress.report({ message: `等待浏览器完成授权…（还剩 ${Math.round((deadline - Date.now()) / 1000)} 秒）` });
+        }
+        let r;
+        try {
+          r = await proxyJson(`/qoder/accounts/device/poll?nonce=${encodeURIComponent(started.nonce)}`, { timeout: 30_000 });
+        } catch {
+          continue;
+        }
+        if (r?.status === 'ok') return { account: r.account };
+        if (r?.status === 'error') return { error: r.error || r.message || '登录失败' };
+      }
+      return { error: '登录超时，请重新发起' };
+    },
+  );
+
+  if (result?.cancelled) {
+    vscode.window.showInformationMessage('Qoder：已取消登录');
+    return;
+  }
+  if (result?.error) {
+    vscode.window.showErrorMessage('Qoder：登录失败 — ' + result.error);
+    output.appendLine('[qoder] 登录失败：' + result.error);
+    return;
+  }
+  if (result?.account) {
+    vscode.window.showInformationMessage(`Qoder：已登录「${result.account.name || '?'}」，模型列表已刷新`);
+    output.appendLine(`[qoder] 登录成功 → ${result.account.name || '?'}`);
+    provider?._onDidChange.fire();
+    if (extensionContext) await autoSyncQoderGroups(extensionContext, { silent: true });
+  }
+}
+
+/** Qoder: 账号管理（切换 / 删除） */
+async function cmdQoderAccounts(provider) {
+  let status;
+  try {
+    status = await proxyJson('/qoder/status');
+  } catch (e) {
+    vscode.window.showErrorMessage('Qoder：读取账号失败 — ' + (e?.message || e));
+    return;
+  }
+  const accounts = Array.isArray(status?.accounts) ? status.accounts : [];
+  if (!accounts.length) {
+    vscode.window.showInformationMessage('Qoder：还没有登录任何账号（命令面板 → Qoder: 登录账号）');
+    return;
+  }
+  const items = accounts.map((a) => ({
+    label: `${a.name || a.id}${a.isActive ? '  $(check)' : ''}`,
+    description: `${a.region === 'intl' ? '国际版' : '国内版'} · ${a.authType === 'pat' ? 'PAT' : '浏览器授权'}`,
+    detail: a.email || a.id,
+    account: a,
+  }));
+  items.push({ label: '$(trash) 删除账号…', description: '', detail: '', account: null });
+  const picked = await vscode.window.showQuickPick(items, { placeHolder: 'Qoder 账号' });
+  if (!picked) return;
+
+  if (!picked.account) {
+    const delPick = await vscode.window.showQuickPick(
+      accounts.map((a) => ({ label: a.name || a.id, description: a.region === 'intl' ? '国际版' : '国内版', account: a })),
+      { placeHolder: '选择要删除的 Qoder 账号' },
+    );
+    if (!delPick) return;
+    const confirm = await vscode.window.showWarningMessage(
+      `删除 Qoder 账号「${delPick.account.name || delPick.account.id}」？`,
+      { modal: true },
+      '删除',
+    );
+    if (confirm !== '删除') return;
+    await proxyJson('/qoder/accounts/remove', { body: { id: delPick.account.id } });
+    vscode.window.showInformationMessage('Qoder：账号已删除');
+    provider?._onDidChange.fire();
+    return;
+  }
+
+  await proxyJson('/qoder/accounts/select', { body: { id: picked.account.id } });
+  vscode.window.showInformationMessage(`Qoder：已切换到「${picked.account.name || picked.account.id}」`);
+  provider?._onDidChange.fire();
+}
+
+/** Qoder 额度的数字格式（Qoder 额度可以是小数，不要和 WorkBuddy 的 formatCredits 混）。 */
+function qoderCreditsText(n) {
+  return typeof n === 'number' ? n.toFixed(2).replace(/\.00$/, '') : '?';
+}
+
+/** `/qoder/credits` 的返回 → 多行文本（`Qoder: 查看额度` 用）。只显示剩余（对齐 WorkBuddy）。 */
+function qoderCreditsLines(r) {
+  const fmt = qoderCreditsText;
+  // remain 在代理侧已经是「全部积分」（套餐 + 签到赠送 + 团队共享）
+  const lines = [
+    `账号：${r.accountName || r.accountId || '?'}`,
+    `剩余 ${fmt(r.remain)} Credits`,
+  ];
+  if (r.addOnRemain > 0 && typeof r.userRemain === 'number') {
+    lines.push(`其中 套餐 ${fmt(r.userRemain)} · 赠送 ${fmt(r.addOnRemain)}`);
+  }
+  if (r.orgRemain > 0) {
+    lines.push(`其中 团队共享 ${fmt(r.orgRemain)}`);
+  }
+  if (r.expiresAt) lines.push(`额度到期：${new Date(r.expiresAt).toLocaleString()}`);
+  return lines;
+}
+
+/**
+ * 读 Qoder 账号 + 每个账号的额度（钱包的 Qoder 区块）。
+ * 失败返回 null：Qoder 挂了不能把 WorkBuddy 的钱包也拖垮。
+ */
+async function loadQoderWallet() {
+  try {
+    const st = await proxyJson('/qoder/status', { timeout: 10_000 });
+    const accounts = Array.isArray(st?.accounts) ? st.accounts : [];
+    // 签到状态和额度并行拉（钱包打开速度）
+    const [checkinMap, rows] = await Promise.all([
+      accounts.length ? fetchQoderCheckinMap() : Promise.resolve(new Map()),
+      Promise.all(
+        accounts.map(async (a) => {
+          let credits = null;
+          try {
+            credits = await proxyJson('/qoder/credits?id=' + encodeURIComponent(a.id), { timeout: 20_000 });
+          } catch { /* 单个账号读失败只影响它自己那一行 */ }
+          return { account: a, credits };
+        })
+      ),
+    ]);
+    const withCheckin = rows.map((r) => ({ ...r, checkin: checkinMap.get(r.account.id) || null }));
+    return { accounts, rows: withCheckin, activeId: st?.activeId || '', checkinMap };
+  } catch (e) {
+    log('[qoder] 钱包读取失败：' + (e?.message || e));
+    return null;
+  }
+}
+
+/** Qoder 各账号的签到状态（官方活动平台）；失败返回空 Map。 */
+async function fetchQoderCheckinMap() {
+  const map = new Map();
+  try {
+    const j = await proxyJson('/qoder/checkin/status', { timeout: 60_000 });
+    for (const a of j.accounts || []) map.set(a.id, a);
+  } catch (e) {
+    log('[qoder] 签到状态读取失败：' + (e?.message || e));
+  }
+  return map;
+}
+
+/** 跑一轮 Qoder 签到。ids 为空 = 签全部 Qoder 账号。 */
+async function postQoderCheckin(ids = null) {
+  const body = Array.isArray(ids) && ids.length ? { ids } : {};
+  return proxyJson('/qoder/checkin', { body, timeout: 120_000 });
+}
+
+/** Qoder 账号数（没登录过 = 0，代理挂了也返 0）。 */
+async function qoderAccountCount() {
+  try {
+    const st = await proxyJson('/qoder/status', { timeout: 10_000 });
+    return Array.isArray(st?.accounts) ? st.accounts.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Qoder: 查看额度 */
+async function cmdQoderCredits() {
+  try {
+    const r = await proxyJson('/qoder/credits', { timeout: 20_000 });
+    vscode.window.showInformationMessage('Qoder 额度', { modal: true, detail: qoderCreditsLines(r).join('\n') });
+  } catch (e) {
+    vscode.window.showErrorMessage('Qoder：查询额度失败 — ' + (e?.message || e));
+  }
+}
+
 // ── 自动更新（GitHub Release）─────────────────────────────────────
 // 为什么必须自己做：VS Code 自带的「自动更新」勾选框对 vsix 装的扩展**无效**。
 // 源码里 `get outdated()` 第一个条件就是 `if (!this.gallery || !this.local) return false;`
@@ -4442,6 +5519,14 @@ async function activate(context) {
     log('提前同步分组失败：' + (e?.message || e));
     log('提前同步分组失败（不影响使用，稍后会重试）：' + (e?.message || e));
   }
+  // Qoder 的账号分组（同一份 chatLanguageModels.json）也提前同步。
+  // ⚠️ 写入新组后 VS Code 需要重载窗口才会为这些组调用 provider（同 WorkBuddy），
+  //    所以把「新增了几组」记下来，启动流程里提示用户重载。
+  let qoderGroupsAdded = 0;
+  try {
+    const qg = await autoSyncQoderGroups(context, { silent: true });
+    qoderGroupsAdded = qg?.added?.length || 0;
+  } catch { /* 同上，不阻塞 */ }
   // 无论成功与否都要放行 provider，否则它的无组调用会一直等到超时
   markGroupsReady();
 
@@ -4450,6 +5535,15 @@ async function activate(context) {
     vscode.lm.registerLanguageModelChatProvider(VENDOR, provider)
   );
   log('provider 已注册');
+
+  // ── Qoder（第二平台）──────────────────────────────────────────────
+  // 独立 vendor：模型选择器里单独分区，不影响 workbuddy 的模型 id / 分组。
+  const qoderProvider = new QoderProvider(context);
+  qoderProviderRef = qoderProvider;
+  context.subscriptions.push(
+    vscode.lm.registerLanguageModelChatProvider(QODER_VENDOR, qoderProvider)
+  );
+  log('Qoder provider 已注册');
 
   // ── 主动催一次首轮解析 ────────────────────────────────────────────
   // 这是「刚 reload 点开下拉框是混合组」的真正修复点。
@@ -4475,6 +5569,9 @@ async function activate(context) {
   } catch (e) {
     log('fire onDidChange 失败：' + (e?.message || e));
   }
+  try {
+    qoderProvider._onDidChange.fire();
+  } catch { /* ignore */ }
 
   // ── 状态栏：当前账号剩余积分 ──────────────────────────────────────
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
@@ -4497,6 +5594,11 @@ async function activate(context) {
   registerCommand(context, 'connect-workbuddy.switchAccount', '切换账号', () =>
     cmdSwitchAccount(provider));
 
+  // Qoder 命令
+  registerCommand(context, 'connect-workbuddy.qoderLogin', 'Qoder 登录', () => cmdQoderLogin(qoderProvider));
+  registerCommand(context, 'connect-workbuddy.qoderAccounts', 'Qoder 账号管理', () => cmdQoderAccounts(qoderProvider));
+  registerCommand(context, 'connect-workbuddy.qoderCredits', 'Qoder 额度', () => cmdQoderCredits());
+
   log('已激活，vendor=' + VENDOR + '，代理=' + getProxyUrl());
   output.appendLine('WorkBuddy provider 已注册（vendor=' + VENDOR + '，代理=' + getProxyUrl() + '）');
 
@@ -4514,6 +5616,7 @@ async function activate(context) {
   //    和模型目录都预热完毕（见 workbuddy-proxy.mjs 的 listen 回调）。
   const runStartup = async () => {
     const n = await checkAccountCount(true);
+    const qn = await qoderAccountCount();
 
     // 定时刷新：**不管当下有没有账号都装上**。
     // 早先只在「启动时已经有账号」的分支里装，结果后来才登录的用户
@@ -4528,11 +5631,11 @@ async function activate(context) {
       if (typeof creditsTimer.unref === 'function') creditsTimer.unref();
     };
 
-    if (n === 0) {
+    if (n === 0 && qn === 0) {
       output.appendLine('检测到 0 个账号 → 触发登录引导');
       await promptLoginOnce(context);
-    } else if (n > 0) {
-      output.appendLine(`已发现 ${n} 个 WorkBuddy 账号`);
+    } else if (n > 0 || qn > 0) {
+      output.appendLine(`已发现 ${n} 个 WorkBuddy 账号${qn ? `、${qn} 个 Qoder 账号` : ''}`);
       // 有账号了，重置标记，以便账号被删光后还能再弹一次
       await context.globalState.update(PROMPT_KEY, false);
       // 每个账号一个模型分组（写了新组才提示重载，平时静默）
@@ -4540,6 +5643,20 @@ async function activate(context) {
       if (groupResult && groupResult.added.length) {
         const pick = await vscode.window.showInformationMessage(
           `WorkBuddy：已为 ${n} 个账号生成模型分组，重载窗口后生效`,
+          '立即重载',
+          '稍后'
+        );
+        if (pick === '立即重载') {
+          vscode.commands.executeCommand('workbench.action.reloadWindow');
+          return;
+        }
+      }
+      // Qoder 账号分组（同一份 chatLanguageModels.json）
+      const qGroupResult = await autoSyncQoderGroups(context, { silent: true });
+      const qAdded = qoderGroupsAdded + (qGroupResult?.added?.length || 0);
+      if (qAdded > 0) {
+        const pick = await vscode.window.showInformationMessage(
+          `Qoder：已为 ${qn} 个账号生成模型分组，重载窗口后生效`,
           '立即重载',
           '稍后'
         );

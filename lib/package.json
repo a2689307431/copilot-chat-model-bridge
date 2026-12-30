@@ -2,8 +2,8 @@
   "type": "module",
   "upstream": {
     "package": "dsh-connect-workbuddy",
-    "version": "5.43.10",
-    "file": "host-heartbeat-MgRABw-P.js",
-    "sha256": "c609549d02fcd81dca9e0f0d63040fadd7be85c74d17771fcd90253df56ee787"
+    "version": "5.43.12",
+    "file": "host-heartbeat-Djt-MhCQ.js",
+    "sha256": "99e63494eb783aebced6784cb79d6684818139394c76c31d7d743b23ded8ae77"
   }
 }

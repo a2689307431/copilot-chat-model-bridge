@@ -14,6 +14,11 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 
+// Qoder（第二平台）的 /qoder/* 路由。见 proxy/qoder/ —— 与 WorkBuddy 完全分账。
+import { handleQoderRoute } from './qoder/routes.mjs';
+// 本地签到日期记录 → 自己算「真连签天数」（上游国内站的 streak_days 是累计，不是连签）。
+import { localStreakDays, recordCheckinDay, todayKey } from './checkin-days.mjs';
+
 // ── DSH 主目录：宿主 vs 我们的私有目录 ────────────────────────────────────
 // 内嵌模块是 DSH 插件，它把「设备盐」之类的东西放在 $DSH_HOME 下。
 // 本扩展不是 DSH，所以：
@@ -832,8 +837,9 @@ function normalizeUpstreamStatus(s) {
     active: s.active !== false,
     checkedIn: s.todayCheckedIn === true,
     streakDays: Number(s.streakDays ?? 0),
-    // ⚠️ 上游 fetchCheckinStatus() **不返回** cumulative_days（它只映射 streak_days）。
-    //    这里留 0，由 withCumulativeDays() 补读（见下方注释）。
+    // ⚠️ 上游 fetchCheckinStatus() 不返回 cumulative_days（只映射 streak_days）。
+    //    这里留 0，由 withCumulativeDays() 补读 —— 用来判断 streak_days 是
+    //    真连签还是「累计」（国内站两者相等，不重置）。
     cumulativeDays: Number(s.cumulativeDays ?? 0),
     totalCredits: Number(s.totalCredits ?? 0),
     todayCredit: Number(s.todayCredit ?? 0),
@@ -843,27 +849,10 @@ function normalizeUpstreamStatus(s) {
 }
 
 /**
- * 补读「累计签到天数」（`cumulative_days`）。
- *
- * ⚠️ **必须读这一项，否则「连签 N 天」是错的**（2026-12-27 用户反馈发现）：
- *
- *   实测 4 个国内账号的原始响应：
- *     `streak_days: 32, cumulative_days: 32, checkin_dates: []`
- *     `streak_days: 36, cumulative_days: 36, checkin_dates: []`
- *     `streak_days: 31, cumulative_days: 31, checkin_dates: []`
- *     `streak_days: 40, cumulative_days: 40, checkin_dates: []`
- *   活动自 2026-09-30 起（已过约 88 天），光签了 31~40 天 —— 中间明显断过，
- *   但 `streak_days` 依然等于 `cumulative_days` → **国内端根本不重置连签**，
- *   那个数字实际就是「累计天数」。
- *
- *   国际站则是真连签：`streak_days: 2, cumulative_days: 8, checkin_dates: [8 天...]`。
- *
- *   所以 UI 不能一律写「连签」：两者相等 → 说「累计」；不等 → 「连签 X 天 · 累计 Y 天」。
- *
- * 为什么不能直接改 `tryUpstreamStatus` 的调用：上游 `fetchCheckinStatus()` 的返回
- * 结构里就没有 `cumulative_days`（lib 那个 `numberField` 只取 `streak_days`），
- * 只能自己再读一次原始接口（同一个 `/v2/billing/meter/checkin-activity-status`）。
- * 一次只读请求，对低频的签到状态查询来说可接受。
+ * 补读「累计签到天数」（`cumulative_days`）—— 只为**区分** streak_days 是不是真连签：
+ *   · 国内站实测 streak_days == cumulative_days（不重置）→ 那是累计，不能当连签
+ *   · 国际站 streak_days < cumulative_days → 是真连签
+ * 上游 fetchCheckinStatus() 的返回结构里没有 cumulative_days，只能自己再读一次原始接口。
  */
 async function withCumulativeDays(cred, accountId, st) {
   if (!st || !st.ok) return st;
@@ -875,9 +864,21 @@ async function withCumulativeDays(cred, accountId, st) {
       if (Number.isFinite(cum) && cum > 0) st.cumulativeDays = cum;
     }
   } catch (e) {
-    // 补读失败不影响主流程：UI 会退回「已签 N 天」
     log(`补读累计签到天数失败（${accountId}）：${e?.message || e}`);
   }
+  return st;
+}
+
+/**
+ * 给签到状态补上本地连签（并记录今天已签）。
+ * `localStreakDays` 是本地记录算出的真连签 —— 国内站 streak_days 是累计，
+ * 不能拿来当连签显示，只能靠本地记录。
+ */
+function withLocalStreak(st, accountId) {
+  if (!st || !st.ok) return st;
+  const today = todayKey();
+  if (st.checkedIn) recordCheckinDay(accountId, today);
+  st.localStreakDays = localStreakDays(accountId, today);
   return st;
 }
 
@@ -909,8 +910,10 @@ async function checkinStatusFor(accountId, region = 'cn') {
 
   // 优先用模块自带的实现：它的 billing 头带完整 wire identity，和官方客户端一致
   const native = await tryUpstreamStatus(cred, accountId, region);
-  // 上游那个返回里没有 cumulative_days，补读一次（见 withCumulativeDays 注释）
-  if (native) return await withCumulativeDays(cred, accountId, native);
+  if (native) {
+    await withCumulativeDays(cred, accountId, native);
+    return withLocalStreak(native, accountId);
+  }
 
   let { http, body } = await callCheckinEndpoint(cred, '/v2/billing/meter/checkin-activity-status');
   if (http === 401 || http === 403) {
@@ -920,18 +923,18 @@ async function checkinStatusFor(accountId, region = 'cn') {
   if (http === 401 || http === 403) return { ok: false, error: 'AUTH', message: '登录已失效，请重新登录账号' };
   if (http < 200 || http >= 300) return { ok: false, error: 'HTTP', message: `查询失败（HTTP ${http}）` };
 
-  return {
+  return withLocalStreak({
     ok: true,
     active: pickField(body, 'active') !== false,
     checkedIn: pickField(body, 'today_checked_in') === true || pickField(body, 'today_checked_in') === 1,
     streakDays: Number(pickField(body, 'streak_days') ?? 0),
-    // 累计签到天数（这个接口的原始数据里就有，直接取）
+    // 累计签到天数（用来区分 streak_days 是真连签还是累计）
     cumulativeDays: Number(pickField(body, 'cumulative_days') ?? 0),
     totalCredits: Number(pickField(body, 'total_credits') ?? 0),
     todayCredit: Number(pickField(body, 'today_credit') ?? pickField(body, 'daily_credit') ?? 0),
     isStreakDay: pickField(body, 'is_streak_day') === true,
     activityName: pickField(body, 'activity_name') ?? '',
-  };
+  }, accountId);
 }
 
 async function checkinFor(accountId, region = 'cn') {
@@ -3098,6 +3101,12 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    // ── Qoder（第二平台）：/qoder/* ──────────────────────────────────
+    // 全部路由在 proxy/qoder/routes.mjs；与 WorkBuddy 路由互不干扰。
+    if (p === '/qoder' || p.startsWith('/qoder/')) {
+      return await handleQoderRoute(req, res, u);
+    }
+
     // 健康检查
     //   /health           → 两个区域各报一份（与 /accounts 默认全区一致）
     //   /health?region=cn → 只看国内
@@ -3376,8 +3385,14 @@ const server = http.createServer(async (req, res) => {
         const sub = await Promise.all(targets.map(async (a) => {
           try {
             const r = await checkinFor(a.id, region);
-            if (r.result === 'CLAIMED' || r.result === 'ALREADY') clearCreditsCache(a.id, region);
-            return { id: a.id, name: a.accountName, region, ...r };
+            if (r.result === 'CLAIMED' || r.result === 'ALREADY') {
+              clearCreditsCache(a.id, region);
+              // 本地记录今天已签（真连签靠它算，上游国内站只有累计）
+              recordCheckinDay(a.id);
+            }
+            const ls = localStreakDays(a.id);
+            if (r.status && typeof r.status === 'object') r.status.localStreakDays = ls;
+            return { id: a.id, name: a.accountName, region, ...r, localStreakDays: ls };
           } catch (e) {
             return { id: a.id, name: a.accountName, region, result: 'ERROR', message: `异常：${e?.message || e}` };
           }
